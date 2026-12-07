@@ -1,0 +1,23 @@
+# Python / venv
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Build & distribution artifacts (publish ZIP via GitHub Releases)
+build/
+dist/
+ZapretManager.spec
+assets/app_icon.ico
+*.log
+*.bak
+
+# Bundled third-party binaries from Flowseal (fetched separately or attached to Releases)
+vendor/
+
+# Local user config
+app_config.json
+.pytest_cache/
+.vscode/

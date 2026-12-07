@@ -1,0 +1,552 @@
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import time
+import winreg
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+import psutil
+
+from . import backend as bk
+from .config import get_bundled_tg_proxy_exe
+
+TG_GITHUB_API_LATEST = "https://api.github.com/repos/Flowseal/tg-ws-proxy/releases/latest"
+TG_GITHUB_RELEASE_URL = "https://github.com/Flowseal/tg-ws-proxy/releases/tag/"
+
+TG_APPDATA_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "TgWsProxy"
+TG_CONFIG_FILE = TG_APPDATA_DIR / "config.json"
+TG_LOG_FILE = TG_APPDATA_DIR / "proxy.log"
+TG_RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+TG_RUN_REG_NAME = "TgWsProxy"
+
+DETACHED_PROCESS = 0x00000008
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+
+
+@dataclass
+class TgProxyStatus:
+    running: bool
+    pids: list[int] = field(default_factory=list)
+    exe_path: str = ""
+    exe_exists: bool = False
+    is_bundled: bool = False
+    local_version: str = "?"
+    host: str = "127.0.0.1"
+    port: int = 1443
+    port_open: bool = False
+    autostart: bool = False
+    stats_line: str = ""
+
+
+@dataclass
+class TgReleaseInfo:
+    local_version: str
+    remote_version: str
+    update_available: bool
+    release_url: str
+    exe_url: str
+    error: str = ""
+
+
+def generate_secret() -> str:
+    return os.urandom(16).hex()
+
+
+def default_tg_config() -> dict[str, Any]:
+    return {
+        "host": "127.0.0.1",
+        "port": 1443,
+        "secret": generate_secret(),
+        "dc_ip": ["2:149.154.167.220", "4:149.154.167.220"],
+        "verbose": False,
+        "autostart": False,
+        "buf_kb": 256,
+        "pool_size": 4,
+        "log_max_mb": 5.0,
+        "check_updates": True,
+        "cfproxy": True,
+        "h2": True,
+        "cfproxy_user_domain_enabled": False,
+        "cfproxy_user_domain": [],
+        "cfproxy_worker_enabled": False,
+        "cfproxy_worker_domain": [],
+        "force_test_dc": False,
+        "no_secure": False,
+        "appearance": "auto",
+        "language": "ru",
+    }
+
+
+def load_tg_config(config_path: Path = TG_CONFIG_FILE) -> dict[str, Any]:
+    defaults = default_tg_config()
+    if not config_path.is_file():
+        return defaults
+    try:
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return defaults
+        merged = copy.deepcopy(raw)
+        for k, v in defaults.items():
+            merged.setdefault(k, v)
+        return merged
+    except Exception:
+        return defaults
+
+
+def _validate_dc_ip_lines(dc_lines: list[str]) -> tuple[bool, list[str], str]:
+    cleaned: list[str] = []
+    for raw in dc_lines:
+        item = raw.strip()
+        if not item:
+            continue
+        if ":" not in item:
+            return False, [], f"Неверный формат DC:IP ({item}). Ожидается например 4:149.154.167.220"
+        dc_part, ip_part = item.split(":", 1)
+        if not dc_part.isdigit() or int(dc_part) < 1 or int(dc_part) > 99:
+            return False, [], f"Неверный номер DC в строке: {item}"
+        try:
+            socket.inet_pton(socket.AF_INET, ip_part.strip())
+        except OSError:
+            return False, [], f"Неверный IPv4 в строке DC:IP: {item}"
+        cleaned.append(f"{int(dc_part)}:{ip_part.strip()}")
+    return True, cleaned, ""
+
+
+def save_tg_config(cfg: dict[str, Any], config_path: Path = TG_CONFIG_FILE) -> tuple[bool, str]:
+    host = str(cfg.get("host", "127.0.0.1")).strip()
+    if not host:
+        return False, "Укажите IP/хост прокси (обычно 127.0.0.1)."
+
+    try:
+        port = int(cfg.get("port", 1443))
+    except (TypeError, ValueError):
+        return False, "Порт должен быть целым числом от 1 до 65535."
+    if not (1 <= port <= 65535):
+        return False, "Порт должен быть в диапазоне 1–65535."
+
+    secret = str(cfg.get("secret", "")).strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{32}", secret):
+        return False, "Secret должен состоять ровно из 32 hex-символов (0-9, a-f)."
+
+    dc_raw = cfg.get("dc_ip", [])
+    if isinstance(dc_raw, str):
+        dc_raw = dc_raw.splitlines()
+    ok_dc, dc_cleaned, dc_err = _validate_dc_ip_lines(list(dc_raw))
+    if not ok_dc:
+        return False, dc_err
+
+    try:
+        buf_kb = max(4, int(cfg.get("buf_kb", 256)))
+    except (TypeError, ValueError):
+        return False, "Размер буфера (buf_kb) должен быть числом."
+    try:
+        pool_size = max(0, int(cfg.get("pool_size", 4)))
+    except (TypeError, ValueError):
+        return False, "Размер пула (pool_size) должен быть числом."
+
+    existing = load_tg_config(config_path) if config_path.is_file() else default_tg_config()
+    existing.update(cfg)
+    existing["host"] = host
+    existing["port"] = port
+    existing["secret"] = secret
+    existing["dc_ip"] = dc_cleaned
+    existing["buf_kb"] = buf_kb
+    existing["pool_size"] = pool_size
+
+    try:
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(
+            json.dumps(existing, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return True, f"Конфигурация TG WS Proxy сохранена в {config_path}."
+    except Exception as exc:
+        return False, f"Не удалось сохранить config.json: {exc}"
+
+
+def build_tg_proxy_url(cfg: dict[str, Any]) -> str:
+    host = str(cfg.get("host", "127.0.0.1")).strip() or "127.0.0.1"
+    if host in ("0.0.0.0", "::", "::0"):
+        host = "127.0.0.1"
+    port = int(cfg.get("port", 1443))
+    secret = str(cfg.get("secret", "")).strip()
+    return f"tg://proxy?server={host}&port={port}&secret=dd{secret}"
+
+
+def open_in_telegram(cfg: dict[str, Any]) -> tuple[bool, str]:
+    url = build_tg_proxy_url(cfg)
+    try:
+        os.startfile(url)
+        return True, f"Открыта ссылка подключения в Telegram: {url}"
+    except Exception as exc:
+        return False, f"Не удалось открыть Telegram ({exc}). Скопируйте ссылку и вставьте в «Избранное»."
+
+
+def get_tg_autostart() -> tuple[bool, str]:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, TG_RUN_REG_PATH) as key:
+            val, _ = winreg.QueryValueEx(key, TG_RUN_REG_NAME)
+            return True, str(val)
+    except FileNotFoundError:
+        return False, ""
+    except Exception:
+        return False, ""
+
+
+def set_tg_autostart(enabled: bool, exe_path: str) -> tuple[bool, str]:
+    try:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, TG_RUN_REG_PATH) as key:
+            if enabled:
+                if not exe_path or not Path(exe_path).is_file():
+                    return False, "Не найден файл TgWsProxy_windows.exe для добавления в автозапуск."
+                winreg.SetValueEx(key, TG_RUN_REG_NAME, 0, winreg.REG_SZ, f'"{exe_path}"')
+                return True, "TG WS Proxy добавлен в автозапуск Windows."
+            try:
+                winreg.DeleteValue(key, TG_RUN_REG_NAME)
+            except FileNotFoundError:
+                pass
+            return True, "TG WS Proxy удалён из автозапуска Windows."
+    except Exception as exc:
+        return False, f"Ошибка изменения автозапуска в реестре: {exc}"
+
+
+def get_tg_pids() -> list[tuple[int, str]]:
+    found: list[tuple[int, str]] = []
+    for proc in psutil.process_iter(["pid", "name", "exe"]):
+        try:
+            name = (proc.info.get("name") or "").lower()
+            if "tgwsproxy" in name:
+                found.append((int(proc.info["pid"]), str(proc.info.get("exe") or "")))
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return found
+
+
+def check_port_listening(host: str, port: int) -> bool:
+    target_host = "127.0.0.1" if host in ("0.0.0.0", "::", "::0", "") else host
+    try:
+        with socket.create_connection((target_host, int(port)), timeout=0.25):
+            return True
+    except OSError:
+        return False
+
+
+def parse_stats_fields(log_path: Path = TG_LOG_FILE) -> dict[str, str]:
+    if not log_path.is_file():
+        return {}
+    try:
+        with log_path.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 65536))
+            tail = f.read().decode("utf-8", errors="ignore")
+    except Exception:
+        return {}
+
+    latest = ""
+    for line in reversed(tail.splitlines()):
+        if "stats:" in line:
+            latest = line
+            break
+    if not latest:
+        return {}
+
+    pairs = dict(re.findall(r"([a-zA-Z0-9_]+)=([^\s]+)", latest))
+    if not pairs:
+        return {}
+    return {
+        "active": pairs.get("active", "0"),
+        "total": pairs.get("total", "0"),
+        "ws": pairs.get("ws", "0"),
+        "cf": pairs.get("cf", "0"),
+        "up": pairs.get("up", "0B"),
+        "down": pairs.get("down", "0B"),
+    }
+
+
+def parse_latest_stats(log_path: Path = TG_LOG_FILE) -> str:
+    fields = parse_stats_fields(log_path)
+    if not fields:
+        return ""
+    return (
+        f"Активно: {fields['active']} | Всего: {fields['total']} | "
+        f"WS: {fields['ws']} | CF: {fields['cf']} | ↑{fields['up']} ↓{fields['down']}"
+    )
+
+
+def read_tg_log_tail(lines: int = 80, log_path: Path = TG_LOG_FILE) -> str:
+    if not log_path.is_file():
+        return "Файл лога пока не создан (proxy.log появится после первого запуска TG WS Proxy)."
+    try:
+        with log_path.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 131072))
+            text = f.read().decode("utf-8", errors="ignore")
+        tail = text.splitlines()[-lines:]
+        return "\n".join(tail)
+    except Exception as exc:
+        return f"Не удалось прочитать лог: {exc}"
+
+
+def get_tg_local_version(exe_path: str) -> str:
+    if exe_path:
+        ver_file = Path(exe_path).parent / "version.txt"
+        if ver_file.is_file():
+            txt = ver_file.read_text(encoding="utf-8-sig", errors="ignore").strip().lstrip("vV")
+            if txt:
+                return txt
+    cache_file = TG_APPDATA_DIR / ".update_check_cache.json"
+    if cache_file.is_file():
+        try:
+            data = json.loads(cache_file.read_text(encoding="utf-8", errors="ignore"))
+            v = str(data.get("current_version") or data.get("version") or "").strip().lstrip("vV")
+            if v:
+                return v
+        except Exception:
+            pass
+    if TG_LOG_FILE.is_file():
+        try:
+            with TG_LOG_FILE.open("rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - 65536))
+                tail = f.read().decode("utf-8", errors="ignore")
+            m = re.findall(r"TG\s+WS\s+Proxy\s+v?([0-9]+(?:\.[0-9]+)+)", tail, re.IGNORECASE)
+            if m:
+                return m[-1]
+        except Exception:
+            pass
+    return "?"
+
+
+def get_tg_status(exe_path: str) -> TgProxyStatus:
+    pids_info = get_tg_pids()
+    pids = [pid for pid, _ in pids_info]
+    active_exe = exe_path
+    if not active_exe and pids_info and pids_info[0][1]:
+        active_exe = pids_info[0][1]
+
+    exe_exists = bool(active_exe and Path(active_exe).is_file())
+    bundled = get_bundled_tg_proxy_exe()
+    is_bundled = False
+    if exe_exists and bundled is not None:
+        try:
+            is_bundled = Path(active_exe).resolve() == bundled.resolve()
+        except OSError:
+            is_bundled = False
+
+    cfg = load_tg_config()
+    host = str(cfg.get("host", "127.0.0.1"))
+    port = int(cfg.get("port", 1443))
+    port_open = check_port_listening(host, port) if pids else False
+    autostart, _ = get_tg_autostart()
+    stats = parse_latest_stats()
+
+    return TgProxyStatus(
+        running=bool(pids),
+        pids=pids,
+        exe_path=active_exe,
+        exe_exists=exe_exists,
+        is_bundled=is_bundled,
+        local_version=get_tg_local_version(active_exe),
+        host=host,
+        port=port,
+        port_open=port_open,
+        autostart=autostart,
+        stats_line=stats,
+    )
+
+
+def start_tg_proxy(exe_path: str) -> tuple[bool, str]:
+    if not exe_path or not Path(exe_path).is_file():
+        return False, "Файл TgWsProxy_windows.exe не найден."
+
+    if get_tg_pids():
+        return True, "TG WS Proxy уже запущен."
+
+    if not TG_CONFIG_FILE.is_file():
+        save_tg_config(default_tg_config(), TG_CONFIG_FILE)
+
+    # Clear stale lock files if no process is running
+    if TG_APPDATA_DIR.is_dir():
+        for lf in TG_APPDATA_DIR.glob("*.lock"):
+            try:
+                lf.unlink()
+            except OSError:
+                pass
+
+    try:
+        subprocess.Popen(
+            [exe_path],
+            cwd=str(Path(exe_path).parent),
+            creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+            close_fds=True,
+        )
+    except Exception as exc:
+        return False, f"Не удалось запустить TG WS Proxy: {exc}"
+
+    cfg = load_tg_config()
+    host = str(cfg.get("host", "127.0.0.1"))
+    port = int(cfg.get("port", 1443))
+    for _ in range(18):
+        time.sleep(0.2)
+        pids = get_tg_pids()
+        if pids and check_port_listening(host, port):
+            return True, f"TG WS Proxy запущен (PID: {pids[0][0]}, порт {port})."
+
+    pids = get_tg_pids()
+    if pids:
+        return True, f"TG WS Proxy запущен (PID: {pids[0][0]})."
+    return False, "Процесс TG WS Proxy не удержался после запуска (проверьте proxy.log)."
+
+
+def stop_tg_proxy() -> tuple[bool, str]:
+    pids_info = get_tg_pids()
+    if not pids_info:
+        return True, "TG WS Proxy уже остановлен."
+
+    procs: list[psutil.Process] = []
+    for pid, _ in pids_info:
+        try:
+            p = psutil.Process(pid)
+            p.terminate()
+            procs.append(p)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
+    _, alive = psutil.wait_procs(procs, timeout=3.0)
+    for p in alive:
+        try:
+            p.kill()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
+    time.sleep(0.2)
+    if TG_APPDATA_DIR.is_dir():
+        for lf in TG_APPDATA_DIR.glob("*.lock"):
+            try:
+                lf.unlink()
+            except OSError:
+                pass
+
+    if get_tg_pids():
+        return False, "Не удалось остановить TG WS Proxy (возможно, запущен с более высокими правами)."
+    return True, "TG WS Proxy остановлен."
+
+
+def restart_tg_proxy(exe_path: str) -> tuple[bool, str]:
+    ok_stop, msg_stop = stop_tg_proxy()
+    if not ok_stop:
+        return False, msg_stop
+    time.sleep(0.35)
+    return start_tg_proxy(exe_path)
+
+
+def get_latest_tg_release(exe_path: str) -> TgReleaseInfo:
+    local_ver = get_tg_local_version(exe_path)
+    try:
+        raw = bk._http_get_bytes(
+            TG_GITHUB_API_LATEST,
+            timeout=8,
+            extra_headers={"Accept": "application/vnd.github+json"},
+        )
+        data = json.loads(raw.decode("utf-8", errors="ignore"))
+    except Exception as exc:
+        return TgReleaseInfo(
+            local_version=local_ver,
+            remote_version="",
+            update_available=False,
+            release_url="",
+            exe_url="",
+            error=f"Ошибка проверки обновлений TG WS Proxy: {exc}",
+        )
+
+    tag = str(data.get("tag_name") or "").strip()
+    remote_ver = tag.lstrip("vV")
+    rel_url = str(data.get("html_url") or f"{TG_GITHUB_RELEASE_URL}{tag}")
+    exe_url = ""
+    for asset in data.get("assets", []):
+        name = str(asset.get("name") or "")
+        if name.lower() == "tgwsproxy_windows.exe":
+            exe_url = str(asset.get("browser_download_url") or "")
+            break
+
+    if not remote_ver or not exe_url:
+        return TgReleaseInfo(
+            local_version=local_ver,
+            remote_version=remote_ver,
+            update_available=False,
+            release_url=rel_url,
+            exe_url="",
+            error="Не найден релиз TgWsProxy_windows.exe на GitHub.",
+        )
+
+    return TgReleaseInfo(
+        local_version=local_ver,
+        remote_version=remote_ver,
+        update_available=bk.is_newer_version(remote_ver, local_ver),
+        release_url=rel_url,
+        exe_url=exe_url,
+    )
+
+
+def download_and_update_tg_proxy(exe_path: str, rel: TgReleaseInfo) -> tuple[bool, str]:
+    if not exe_path:
+        return False, "Не указан путь к TgWsProxy_windows.exe."
+    if not rel.exe_url:
+        return False, "Отсутствует ссылка на скачивание TgWsProxy_windows.exe."
+
+    target = Path(exe_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        payload = bk._http_get_bytes(rel.exe_url, timeout=90)
+    except Exception as exc:
+        return False, f"Не удалось скачать обновление TG WS Proxy: {exc}"
+
+    if len(payload) < 1024 * 1024 or not payload.startswith(b"MZ"):
+        return False, "Скачанный файл не похож на корректный TgWsProxy_windows.exe."
+
+    was_running = bool(get_tg_pids())
+    if was_running:
+        ok_stop, msg_stop = stop_tg_proxy()
+        if not ok_stop:
+            return False, msg_stop
+
+    tmp_new = target.with_suffix(".exe.new")
+    bak_old = target.with_suffix(".exe.bak")
+    try:
+        tmp_new.write_bytes(payload)
+        if target.exists():
+            if bak_old.exists():
+                bak_old.unlink()
+            target.replace(bak_old)
+        tmp_new.replace(target)
+        if bak_old.exists():
+            try:
+                bak_old.unlink()
+            except OSError:
+                pass
+        (target.parent / "version.txt").write_text(f"{rel.remote_version}\n", encoding="utf-8")
+    except Exception as exc:
+        if not target.exists() and bak_old.exists():
+            try:
+                bak_old.replace(target)
+            except OSError:
+                pass
+        return False, f"Ошибка замены TgWsProxy_windows.exe: {exc}"
+
+    if was_running:
+        ok_start, msg_start = start_tg_proxy(str(target))
+        if not ok_start:
+            return True, f"TG WS Proxy обновлён до v{rel.remote_version}, но не перезапустился: {msg_start}"
+
+    return True, f"TG WS Proxy обновлён до версии v{rel.remote_version}."

@@ -1,0 +1,1983 @@
+from __future__ import annotations
+
+import ctypes
+import glob
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
+import winreg
+import zipfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import psutil
+
+from . import APP_VERSION
+from .config import SAFE_SYSTEM_ZAPRET_DIR
+
+CREATE_NO_WINDOW = 0x08000000
+
+CONFLICTING_SERVICES = ("GoodbyeDPI", "discordfix_zapret", "winws1", "winws2")
+
+YOUTUBE_WS_MODES: dict[str, tuple[str, str]] = {
+    "disabled": ("", ""),
+    "ws-fake": (
+        '--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 '
+        '--lua-desync=multidisorder:pos=1,midsld:ip_id=zero',
+        "--blob=gz:0x00000000",
+    ),
+    "ws-disorder": (
+        "--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero",
+        "",
+    ),
+    "ws-disorder2": (
+        "--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero",
+        "",
+    ),
+}
+
+GITHUB_VERSION_URL = (
+    "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main/.service/version.txt"
+)
+GITHUB_RELEASE_URL = "https://github.com/Flowseal/zapret-discord-youtube/releases/tag/"
+GITHUB_API_LATEST_URL = (
+    "https://api.github.com/repos/Flowseal/zapret-discord-youtube/releases/latest"
+)
+GITHUB_ZIP_FALLBACK_TEMPLATE = (
+    "https://github.com/Flowseal/zapret-discord-youtube/releases/download/{ver}/zapret-discord-youtube-{ver}.zip"
+)
+GITHUB_IPSET_URL = (
+    "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/refs/heads/main/.service/ipset-service.txt"
+)
+GITHUB_HOSTS_URL = (
+    "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/refs/heads/main/.service/hosts"
+)
+
+
+@dataclass
+class ReleaseInfo:
+    local_version: str
+    remote_version: str
+    update_available: bool
+    release_url: str
+    zip_url: str
+    release_notes: str = ""
+    error: str = ""
+
+
+@dataclass
+class ZapretStatus:
+    zapret_dir: str
+    zapret_dir_valid: bool
+    local_version: str
+    is_admin: bool
+    zapret_service_state: str
+    windivert_state: str
+    active_strategy: str
+    winws_pids: list[int] = field(default_factory=list)
+    windivert_sys_exists: bool = False
+    image_path: str = ""
+
+
+@dataclass
+class GameFilterConfig:
+    mode: str = "disabled"  # disabled | all | tcp | udp
+    tcp_range: str = "1024-65535"
+    udp_range: str = "1024-65535"
+
+    @property
+    def game_filter_arg(self) -> str:
+        if self.mode == "all":
+            return self.tcp_range
+        if self.mode == "tcp":
+            return self.tcp_range
+        if self.mode == "udp":
+            return self.udp_range
+        return "12"
+
+    @property
+    def game_filter_tcp_arg(self) -> str:
+        return self.tcp_range if self.mode in ("all", "tcp") else "12"
+
+    @property
+    def game_filter_udp_arg(self) -> str:
+        return self.udp_range if self.mode in ("all", "udp") else "12"
+
+
+@dataclass
+class ActiveFakesInfo:
+    current_discord: str
+    current_game: str
+    available_fakes: list[str]
+
+
+@dataclass
+class DiagnosticItem:
+    key: str
+    title: str
+    status: str  # ok | warn | error
+    detail: str
+    fix_action: Optional[str] = None  # tcp_timestamps | remove_conflicts | remove_windivert | None
+    fix_data: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ConnectivityResult:
+    name: str
+    url: str
+    http_code: str
+    time_sec: float
+    ok: bool
+    detail: str
+
+
+def _run_cmd(args: list[str], timeout: int = 20, encoding: str = "utf-8") -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            encoding=encoding,
+            errors="replace",
+            timeout=timeout,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+    except subprocess.TimeoutExpired:
+        return -1, "", "Превышено время ожидания команды"
+    except Exception as exc:
+        return -1, "", str(exc)
+
+
+def is_admin() -> bool:
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def relaunch_as_admin(script_path: Optional[str] = None) -> bool:
+    if getattr(sys, "frozen", False):
+        exe_path = Path(sys.executable).resolve()
+        rc = ctypes.windll.shell32.ShellExecuteW(
+            None,
+            "runas",
+            str(exe_path),
+            "",
+            str(exe_path.parent),
+            1,
+        )
+        return rc > 32
+
+    python_exe = Path(sys.executable)
+    pythonw = python_exe.with_name("pythonw.exe")
+    exe = str(pythonw if pythonw.exists() else python_exe)
+    target = script_path or str(Path(__file__).resolve().parents[2] / "run_gui.pyw")
+    params = f'"{target}"'
+    rc = ctypes.windll.shell32.ShellExecuteW(
+        None,
+        "runas",
+        exe,
+        params,
+        str(Path(target).parent),
+        1,
+    )
+    return rc > 32
+
+
+def validate_zapret_dir(zdir: str) -> bool:
+    if not zdir or not zdir.strip():
+        return False
+    p = Path(zdir)
+    return (
+        p.is_dir()
+        and (p / "service.bat").is_file()
+        and (p / "bin" / "winws2.exe").is_file()
+        and (p / "lists").is_dir()
+    )
+
+
+def get_local_version(zdir: str) -> str:
+    sb = Path(zdir) / "service.bat"
+    if not sb.is_file():
+        return "?"
+    try:
+        txt = sb.read_text(encoding="utf-8", errors="ignore")
+        m = re.search(r'set\s+"LOCAL_VERSION=([^"]+)"', txt, re.IGNORECASE)
+        return m.group(1).strip() if m else "?"
+    except Exception:
+        return "?"
+
+
+def query_service_state(service_name: str) -> str:
+    rc, out, err = _run_cmd(["sc.exe", "query", service_name], timeout=8, encoding="oem")
+    combined = f"{out}\n{err}"
+    if rc != 0:
+        if "1060" in combined or "не установлена" in combined.lower() or "does not exist" in combined.lower():
+            return "NOT_INSTALLED"
+        return "UNKNOWN"
+    m = re.search(
+        r":\s*\d+\s+(STOPPED|START_PENDING|STOP_PENDING|RUNNING|CONTINUE_PENDING|PAUSE_PENDING|PAUSED)\b",
+        out,
+        re.IGNORECASE,
+    )
+    if m:
+        return m.group(1).upper()
+    return "UNKNOWN"
+
+
+def get_service_registry_info() -> tuple[str, str]:
+    strategy = ""
+    image_path = ""
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Services\zapret",
+        ) as key:
+            try:
+                strategy, _ = winreg.QueryValueEx(key, "zapret-discord-youtube")
+            except FileNotFoundError:
+                pass
+            try:
+                image_path, _ = winreg.QueryValueEx(key, "ImagePath")
+            except FileNotFoundError:
+                pass
+    except FileNotFoundError:
+        pass
+    except Exception:
+        pass
+    return str(strategy or ""), str(image_path or "")
+
+
+def get_winws_pids() -> list[int]:
+    pids: list[int] = []
+    for proc in psutil.process_iter(["pid", "name"]):
+        try:
+            name = (proc.info.get("name") or "").lower()
+            if name in ("winws2.exe", "winws.exe"):
+                pids.append(int(proc.info["pid"]))
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return pids
+
+
+def get_status(zdir: str) -> ZapretStatus:
+    valid = validate_zapret_dir(zdir)
+    strategy, image_path = get_service_registry_info()
+    bin_dir = Path(zdir) / "bin"
+    sys_exists = any(bin_dir.glob("*.sys")) if bin_dir.is_dir() else False
+    return ZapretStatus(
+        zapret_dir=zdir,
+        zapret_dir_valid=valid,
+        local_version=get_local_version(zdir) if valid else "?",
+        is_admin=is_admin(),
+        zapret_service_state=query_service_state("zapret"),
+        windivert_state=query_service_state("WinDivert"),
+        active_strategy=strategy,
+        winws_pids=get_winws_pids(),
+        windivert_sys_exists=sys_exists,
+        image_path=image_path,
+    )
+
+
+def _natural_sort_key(name: str) -> str:
+    return re.sub(r"(\d+)", lambda m: m.group(1).zfill(8), name.lower())
+
+
+def list_strategies(zdir: str) -> list[str]:
+    p = Path(zdir)
+    if not p.is_dir():
+        return []
+    bats = [
+        f.name
+        for f in p.glob("*.bat")
+        if f.is_file() and not f.name.lower().startswith("service")
+    ]
+    return sorted(bats, key=_natural_sort_key)
+
+
+def validate_port_range(spec: str) -> Optional[str]:
+    cleaned = spec.replace(" ", "").strip()
+    if not cleaned:
+        return None
+    parts = cleaned.split(",")
+    for item in parts:
+        if not re.fullmatch(r"[1-9]\d*(?:-[1-9]\d*)?", item):
+            return None
+        if "-" in item:
+            s_str, e_str = item.split("-", 1)
+            if len(s_str) > 5 or len(e_str) > 5:
+                return None
+            s_num, e_num = int(s_str), int(e_str)
+            if s_num > 65535 or e_num > 65535 or s_num > e_num:
+                return None
+        else:
+            if len(item) > 5 or int(item) > 65535:
+                return None
+    return cleaned
+
+
+def get_game_filter(zdir: str) -> GameFilterConfig:
+    cfg = GameFilterConfig()
+    flag_file = Path(zdir) / "utils" / "game_filter.enabled"
+    if not flag_file.is_file():
+        return cfg
+
+    tcp_cand = ""
+    udp_cand = ""
+    for line in flag_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = line.strip()
+        if not line or "=" not in line:
+            key = line.lower()
+            if key in ("all", "tcp", "udp"):
+                cfg.mode = key
+            continue
+        k, v = line.split("=", 1)
+        k_low = k.strip().lower()
+        v_str = v.strip()
+        if k_low == "mode":
+            cfg.mode = v_str.lower()
+        elif k_low == "all":
+            cfg.mode = "all"
+        elif k_low == "udp":
+            if v_str == "":
+                cfg.mode = "udp"
+            else:
+                udp_cand = v_str
+        elif k_low == "tcp":
+            if v_str == "":
+                cfg.mode = "tcp"
+            else:
+                tcp_cand = v_str
+
+    valid_tcp = validate_port_range(tcp_cand)
+    if valid_tcp:
+        cfg.tcp_range = valid_tcp
+    valid_udp = validate_port_range(udp_cand)
+    if valid_udp:
+        cfg.udp_range = valid_udp
+
+    if cfg.mode not in ("disabled", "all", "tcp", "udp"):
+        cfg.mode = "disabled"
+    return cfg
+
+
+def set_game_filter(
+    zdir: str,
+    mode: str,
+    tcp_range: str = "1024-65535",
+    udp_range: str = "1024-65535",
+) -> tuple[bool, str]:
+    mode = mode.lower().strip()
+    if mode not in ("disabled", "all", "tcp", "udp"):
+        return False, f"Неверный режим Game Filter: {mode}"
+    vtcp = validate_port_range(tcp_range)
+    vudp = validate_port_range(udp_range)
+    if not vtcp or not vudp:
+        return False, "Неверный формат диапазона портов (пример: 1024-65535 или 1024-1934,1936-65535)"
+
+    flag_file = Path(zdir) / "utils" / "game_filter.enabled"
+    flag_file.parent.mkdir(parents=True, exist_ok=True)
+    flag_file.write_text(
+        f"mode={mode}\ntcp={vtcp}\nudp={vudp}\n",
+        encoding="utf-8",
+    )
+    return True, f"Game Filter сохранён: {mode} (TCP: {vtcp}, UDP: {vudp})"
+
+
+def get_youtube_ws(zdir: str) -> str:
+    ws_file = Path(zdir) / "utils" / "youtube_ws.enabled"
+    if not ws_file.is_file():
+        return "ws-disorder"
+    txt = ws_file.read_text(encoding="utf-8", errors="ignore")
+    for line in txt.splitlines():
+        m = re.fullmatch(r"mode=([a-z][a-z0-9-]*)", line.strip(), re.IGNORECASE)
+        if m:
+            cand = m.group(1).lower()
+            if cand in YOUTUBE_WS_MODES:
+                return cand
+    return "disabled"
+
+
+def set_youtube_ws(zdir: str, mode: str) -> tuple[bool, str]:
+    mode = mode.lower().strip()
+    if mode not in YOUTUBE_WS_MODES:
+        return False, f"Неизвестный режим YouTube WS: {mode}"
+    ws_file = Path(zdir) / "utils" / "youtube_ws.enabled"
+    ws_file.parent.mkdir(parents=True, exist_ok=True)
+    ws_file.write_text(f"mode={mode}\n", encoding="utf-8")
+    return True, f"Режим YouTube WS установлен: {mode}"
+
+
+def get_youtube_ws_args(zdir: str) -> tuple[str, str, str]:
+    mode = get_youtube_ws(zdir)
+    if mode == "disabled":
+        return mode, "", ""
+    actions, extra = YOUTUBE_WS_MODES[mode]
+    opts = (
+        '--wf-tcp-empty=1 --ipcache-hostname=1 '
+        '--lua-init=@"..\\lua\\wssize-compensate.lua" '
+        '--lua-init=@"..\\lua\\wssize-retry.lua"'
+    )
+    if extra:
+        opts = f"{opts} {extra}"
+    profile = (
+        "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com "
+        "--payload=all --in-range=-s1 --lua-desync=wssize_first_retry "
+        "--lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 "
+        f"--payload=tls_client_hello {actions} --new"
+    )
+    return mode, opts, profile
+
+
+def parse_strategy_bat(zdir: str, bat_name: str) -> str:
+    bat_path = Path(zdir) / bat_name
+    if not bat_path.is_file():
+        raise FileNotFoundError(f"Файл стратегии не найден: {bat_path}")
+
+    gf = get_game_filter(zdir)
+    _, yt_opts, yt_profile = get_youtube_ws_args(zdir)
+
+    lines = bat_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    captured_parts: list[str] = ["--chdir"]
+    capture = 0
+
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped:
+            # cmd.exe `for /f` ignores blank lines while keeping capture state
+            continue
+
+        line = raw_line.lstrip()
+        if capture == 0:
+            if line[:6].lower() == "start " and "winws2.exe" in line.lower():
+                idx = line.lower().find('winws2.exe"')
+                if idx != -1:
+                    line = line[idx + len('winws2.exe"') :]
+                    capture = 1
+                else:
+                    continue
+            else:
+                continue
+
+        if capture == 1:
+            line = line.rstrip("\r\n")
+            if line.endswith("^"):
+                line = line[:-1]
+            else:
+                capture = 2
+
+            if line.startswith(" "):
+                line = line[1:]
+            if line.endswith(" "):
+                line = line[:-1]
+
+            replacements = {
+                "%BIN%": ".\\",
+                "%LISTS%": "..\\lists\\",
+                "%LUA%": "..\\lua\\",
+                "%GameFilter%": gf.game_filter_arg,
+                "%GameFilterTCP%": gf.game_filter_tcp_arg,
+                "%GameFilterUDP%": gf.game_filter_udp_arg,
+                "%YoutubeWSOptions%": yt_opts,
+                "%YoutubeWSProfile%": yt_profile,
+            }
+            for k, v in replacements.items():
+                line = line.replace(k, v)
+
+            captured_parts.append(line)
+            if capture == 2:
+                break
+
+    if capture != 2:
+        raise ValueError(f"Не удалось разобрать команду winws2.exe из {bat_name}")
+
+    # Join with single space identically to service.bat (`set "args=!args! !line!"`)
+    return " ".join(captured_parts)
+
+
+def enable_tcp_timestamps() -> tuple[bool, str]:
+    rc, out, _ = _run_cmd(["netsh", "interface", "tcp", "show", "global"], timeout=8, encoding="oem")
+    if rc == 0 and re.search(r"timestamps\s*:\s*enabled|метки\s+времени.*включен", out, re.IGNORECASE):
+        return True, "TCP timestamps уже включены"
+    rc2, out2, err2 = _run_cmd(
+        ["netsh", "interface", "tcp", "set", "global", "timestamps=enabled"],
+        timeout=8,
+        encoding="oem",
+    )
+    if rc2 == 0:
+        return True, "TCP timestamps включены"
+    return False, err2 or out2 or "Не удалось включить TCP timestamps (нужны права администратора)"
+
+
+def install_service(zdir: str, bat_name: str) -> tuple[bool, str]:
+    if not is_admin():
+        return False, "Для установки службы нужны права администратора."
+    if not validate_zapret_dir(zdir):
+        return False, "Указана некорректная папка Zapret 2.0.0."
+
+    try:
+        raw_args = parse_strategy_bat(zdir, bat_name)
+    except Exception as exc:
+        return False, str(exc)
+
+    enable_tcp_timestamps()
+
+    bin_exe = str(Path(zdir) / "bin" / "winws2.exe")
+    full_bin_path = f'"{bin_exe}" {raw_args}'
+
+    _run_cmd(["net", "stop", "zapret"], timeout=15)
+    _run_cmd(["sc.exe", "delete", "zapret"], timeout=10)
+    time.sleep(0.4)
+
+    rc, out, err = _run_cmd(
+        [
+            "sc.exe",
+            "create",
+            "zapret",
+            "binPath=",
+            full_bin_path,
+            "DisplayName=",
+            "zapret",
+            "start=",
+            "auto",
+        ],
+        timeout=15,
+    )
+    if rc != 0:
+        return False, f"Ошибка создания службы zapret: {err or out}"
+
+    _run_cmd(["sc.exe", "description", "zapret", "Zapret DPI bypass software"], timeout=10)
+
+    rc_start, out_start, err_start = _run_cmd(["sc.exe", "start", "zapret"], timeout=15)
+    if rc_start != 0:
+        return False, f"Служба создана, но не запустилась: {err_start or out_start}"
+
+    stem = Path(bat_name).stem
+    try:
+        with winreg.CreateKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Services\zapret",
+        ) as key:
+            winreg.SetValueEx(key, "zapret-discord-youtube", 0, winreg.REG_SZ, stem)
+    except Exception as exc:
+        return True, f"Служба запущена ({stem}), но не удалось записать имя стратегии в реестр: {exc}"
+
+    return True, f"Служба zapret установлена и запущена со стратегией «{stem}»."
+
+
+def restart_service() -> tuple[bool, str]:
+    if not is_admin():
+        return False, "Для перезапуска службы нужны права администратора."
+
+    state = query_service_state("zapret")
+    if state == "NOT_INSTALLED":
+        return False, "Служба zapret не установлена. Выберите стратегию и нажмите «Установить / Переустановить службу»."
+
+    if state in ("RUNNING", "START_PENDING", "PAUSED"):
+        _run_cmd(["net", "stop", "zapret"], timeout=15)
+        for _ in range(20):
+            if query_service_state("zapret") in ("STOPPED", "NOT_INSTALLED"):
+                break
+            time.sleep(0.25)
+
+    rc, out, err = _run_cmd(["sc.exe", "start", "zapret"], timeout=15)
+    if rc == 0:
+        return True, "Служба zapret перезапущена."
+    return False, f"Не удалось запустить службу zapret: {err or out}"
+
+
+def pause_service() -> tuple[bool, str]:
+    if not is_admin():
+        return False, "Для постановки службы на паузу нужны права администратора."
+    state = query_service_state("zapret")
+    if state == "NOT_INSTALLED":
+        return False, "Служба zapret не установлена."
+    if state == "STOPPED" and not get_winws_pids():
+        return True, "Служба zapret уже на паузе."
+
+    _run_cmd(["net", "stop", "zapret"], timeout=15, encoding="oem")
+    for _ in range(20):
+        if query_service_state("zapret") in ("STOPPED", "NOT_INSTALLED"):
+            break
+        time.sleep(0.25)
+    for pname in ("winws.exe", "winws2.exe"):
+        _run_cmd(["taskkill.exe", "/IM", pname, "/F"], timeout=6, encoding="oem")
+    return True, "Служба zapret поставлена на паузу (можно включать VPN)."
+
+
+def resume_service() -> tuple[bool, str]:
+    if not is_admin():
+        return False, "Для возобновления службы нужны права администратора."
+    state = query_service_state("zapret")
+    if state == "NOT_INSTALLED":
+        return False, "Служба zapret не установлена. Выберите стратегию и установите службу."
+    if state == "RUNNING" and get_winws_pids():
+        return True, "Служба zapret уже работает."
+
+    rc, out, err = _run_cmd(["sc.exe", "start", "zapret"], timeout=15, encoding="oem")
+    if rc == 0:
+        for _ in range(16):
+            if query_service_state("zapret") == "RUNNING":
+                break
+            time.sleep(0.25)
+        return True, "Служба zapret возобновлена."
+    return False, f"Не удалось возобновить службу zapret: {err or out}"
+
+
+def remove_service() -> tuple[bool, str]:
+    if not is_admin():
+        return False, "Для удаления службы нужны права администратора."
+
+    logs: list[str] = []
+    if query_service_state("zapret") != "NOT_INSTALLED":
+        _run_cmd(["net", "stop", "zapret"], timeout=15)
+        rc, out, err = _run_cmd(["sc.exe", "delete", "zapret"], timeout=10)
+        logs.append("Служба zapret удалена" if rc == 0 else f"zapret: {err or out}")
+    else:
+        logs.append("Служба zapret не была установлена")
+
+    for pname in ("winws.exe", "winws2.exe"):
+        _run_cmd(["taskkill.exe", "/IM", pname, "/F"], timeout=8)
+
+    for drv in ("WinDivert", "WinDivert14"):
+        if query_service_state(drv) != "NOT_INSTALLED":
+            _run_cmd(["net", "stop", drv], timeout=12)
+            _run_cmd(["sc.exe", "delete", drv], timeout=10)
+            logs.append(f"Драйвер {drv} остановлен и удалён")
+
+    return True, "; ".join(logs)
+
+
+def get_ipset_info(zdir: str) -> tuple[str, int, bool]:
+    list_file = Path(zdir) / "lists" / "ipset-all.txt"
+    backup_file = Path(zdir) / "lists" / "ipset-all.txt.backup"
+    has_backup = backup_file.is_file()
+    if not list_file.is_file():
+        return "any", 0, has_backup
+    lines = list_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+    non_empty = [l for l in lines if l.strip()]
+    if len(non_empty) == 0:
+        return "any", 0, has_backup
+    if any("203.0.113.113/32" in l for l in non_empty):
+        return "none", len(non_empty), has_backup
+    return "loaded", len(non_empty), has_backup
+
+
+def set_ipset_mode(zdir: str, target_mode: str) -> tuple[bool, str]:
+    target_mode = target_mode.lower().strip()
+    if target_mode not in ("loaded", "none", "any"):
+        return False, f"Неизвестный режим IPSet: {target_mode}"
+
+    list_file = Path(zdir) / "lists" / "ipset-all.txt"
+    backup_file = Path(zdir) / "lists" / "ipset-all.txt.backup"
+    list_file.parent.mkdir(parents=True, exist_ok=True)
+    current_mode, _, _ = get_ipset_info(zdir)
+
+    if current_mode == target_mode:
+        return True, f"IPSet уже находится в режиме {target_mode}."
+
+    # Preserve loaded list into backup if currently loaded
+    if current_mode == "loaded" and list_file.is_file():
+        shutil.copy2(list_file, backup_file)
+
+    if target_mode == "none":
+        list_file.write_text("203.0.113.113/32\n", encoding="utf-8")
+        return True, "IPSet переключён в режим «none» (фильтрация по IP-списку отключена, работают списки доменов)."
+    if target_mode == "any":
+        list_file.write_text("", encoding="utf-8")
+        return True, "IPSet переключён в режим «any» (обход применяется ко всем IP-адресам)."
+
+    # target_mode == "loaded"
+    if backup_file.is_file():
+        shutil.copy2(backup_file, list_file)
+        return True, "IPSet переключён в режим «loaded» (восстановлен список из резервной копии)."
+    return False, "Резервная копия ipset-all.txt.backup не найдена. Нажмите «Обновить IPSet» во вкладке обновлений."
+
+
+def get_check_updates(zdir: str) -> bool:
+    return (Path(zdir) / "utils" / "check_updates.enabled").is_file()
+
+
+def set_check_updates(zdir: str, enabled: bool) -> tuple[bool, str]:
+    flag = Path(zdir) / "utils" / "check_updates.enabled"
+    flag.parent.mkdir(parents=True, exist_ok=True)
+    if enabled:
+        flag.write_text("ENABLED\n", encoding="utf-8")
+        return True, "Автопроверка обновлений включена."
+    if flag.exists():
+        flag.unlink()
+    return True, "Автопроверка обновлений отключена."
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def get_active_fakes(zdir: str) -> ActiveFakesInfo:
+    bin_dir = Path(zdir) / "bin"
+    if not bin_dir.is_dir():
+        return ActiveFakesInfo("(не найдено)", "(не найдено)", [])
+
+    fakes: dict[str, str] = {}
+    available: list[str] = []
+    for p in sorted(bin_dir.glob("*.bin")):
+        if not p.name.upper().startswith("ACTIVE_"):
+            available.append(p.stem)
+            fakes[_sha256_file(p)] = p.stem
+
+    disc_path = bin_dir / "ACTIVE_DISCORD_UDP.bin"
+    game_path = bin_dir / "ACTIVE_GAME_UDP.bin"
+    cur_disc = fakes.get(_sha256_file(disc_path), "(пользовательский)") if disc_path.is_file() else "(не найдено)"
+    cur_game = fakes.get(_sha256_file(game_path), "(пользовательский)") if game_path.is_file() else "(не найдено)"
+    return ActiveFakesInfo(cur_disc, cur_game, available)
+
+
+def replace_active_fake(zdir: str, kind: str, source_stem: str) -> tuple[bool, str]:
+    bin_dir = Path(zdir) / "bin"
+    src = bin_dir / f"{source_stem}.bin"
+    if not src.is_file():
+        return False, f"Файл фейка не найден: {src.name}"
+
+    if kind == "discord":
+        dst = bin_dir / "ACTIVE_DISCORD_UDP.bin"
+    elif kind == "game":
+        dst = bin_dir / "ACTIVE_GAME_UDP.bin"
+    else:
+        return False, f"Неизвестный тип фейка: {kind}"
+
+    shutil.copyfile(src, dst)
+    return True, f"{dst.name} заменён на {src.name}."
+
+
+def read_list_file(zdir: str, filename: str) -> str:
+    p = Path(zdir) / "lists" / filename
+    if not p.is_file():
+        return ""
+    return p.read_text(encoding="utf-8", errors="ignore")
+
+
+def write_list_file(zdir: str, filename: str, content: str) -> tuple[bool, str]:
+    p = Path(zdir) / "lists" / filename
+    p.parent.mkdir(parents=True, exist_ok=True)
+    normalized = content.replace("\r\n", "\n").strip()
+
+    if filename == "list-general-user.txt" and not any(
+        l.strip() and not l.strip().startswith("#") for l in normalized.splitlines()
+    ):
+        normalized = "# Never leave this file empty\ndomain.example.abc"
+    elif filename == "list-exclude-user.txt" and not any(
+        l.strip() and not l.strip().startswith("#") for l in normalized.splitlines()
+    ):
+        normalized = "domain.example.abc"
+    elif filename == "ipset-exclude-user.txt" and not any(
+        l.strip() and not l.strip().startswith("#") for l in normalized.splitlines()
+    ):
+        normalized = "203.0.113.113/32"
+
+    p.write_text(normalized + "\n", encoding="utf-8")
+    return True, f"Файл lists\\{filename} сохранён."
+
+
+def scan_browser_domains(zdir: str) -> tuple[list[tuple[str, int]], list[tuple[str, int]], list[str]]:
+    local = os.environ.get("LOCALAPPDATA", "")
+    roaming = os.environ.get("APPDATA", "")
+    candidates: list[tuple[str, str, str]] = []
+
+    chromium_bases = [
+        ("Chrome", os.path.join(local, "Google", "Chrome", "User Data")),
+        ("Edge", os.path.join(local, "Microsoft", "Edge", "User Data")),
+        ("Yandex", os.path.join(local, "Yandex", "YandexBrowser", "User Data")),
+        ("Brave", os.path.join(local, "BraveSoftware", "Brave-Browser", "User Data")),
+        ("Vivaldi", os.path.join(local, "Vivaldi", "User Data")),
+        ("Opera", os.path.join(roaming, "Opera Software", "Opera Stable")),
+        ("OperaGX", os.path.join(roaming, "Opera Software", "Opera GX Stable")),
+        ("Comet", os.path.join(local, "Perplexity", "Comet", "User Data")),
+    ]
+    for name, base in chromium_bases:
+        if os.path.exists(base):
+            for h in glob.glob(os.path.join(base, "History")) + glob.glob(
+                os.path.join(base, "*", "History")
+            ):
+                candidates.append((name, "chromium", h))
+
+    for name, base in [
+        ("Firefox", os.path.join(roaming, "Mozilla", "Firefox", "Profiles")),
+        ("Zen", os.path.join(roaming, "zen", "Profiles")),
+    ]:
+        if os.path.exists(base):
+            for h in glob.glob(os.path.join(base, "*", "places.sqlite")):
+                candidates.append((name, "firefox", h))
+
+    excl = set()
+    for fn in ("list-exclude.txt", "list-exclude-user.txt"):
+        for line in read_list_file(zdir, fn).splitlines():
+            s = line.strip().lower()
+            if s and not s.startswith("#"):
+                excl.add(s)
+
+    gen = set()
+    for fn in ("list-general.txt", "list-general-user.txt", "list-google.txt"):
+        for line in read_list_file(zdir, fn).splitlines():
+            s = line.strip().lstrip("^").lower()
+            if s and not s.startswith("#"):
+                gen.add(s)
+
+    counts: Counter[str] = Counter()
+    browsers_seen: list[str] = []
+
+    for bname, btype, path in candidates:
+        browsers_seen.append(bname)
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".db")
+        tmp.close()
+        try:
+            shutil.copy2(path, tmp.name)
+            conn = sqlite3.connect(tmp.name)
+            sql = (
+                "SELECT url, visit_count FROM urls WHERE visit_count > 0"
+                if btype == "chromium"
+                else "SELECT url, visit_count FROM moz_places WHERE visit_count > 0"
+            )
+            for url, vc in conn.execute(sql):
+                try:
+                    host = urllib.parse.urlparse(url).hostname
+                    if not host:
+                        continue
+                    host = host.lower().strip(".")
+                    parts = host.split(".")
+                    if len(parts) >= 2 and not all(p.isdigit() for p in parts):
+                        base = ".".join(parts[-2:])
+                        counts[base] += vc or 1
+                except Exception:
+                    continue
+            conn.close()
+        except Exception:
+            pass
+        finally:
+            try:
+                os.unlink(tmp.name)
+            except Exception:
+                pass
+
+    ru_list: list[tuple[str, int]] = []
+    other_list: list[tuple[str, int]] = []
+    for dom, cnt in counts.most_common(400):
+        if dom in excl or dom in gen:
+            continue
+        if dom.endswith((".ru", ".su", ".rf", ".xn--p1ai", ".by", ".kz")):
+            ru_list.append((dom, cnt))
+        else:
+            other_list.append((dom, cnt))
+
+    return ru_list[:60], other_list[:60], sorted(set(browsers_seen))
+
+
+def run_diagnostics(zdir: str) -> list[DiagnosticItem]:
+    items: list[DiagnosticItem] = []
+
+    # 1. Path Cyrillic & OneDrive
+    has_cyr = bool(re.search(r"[а-яА-ЯёЁ]", zdir))
+    items.append(
+        DiagnosticItem(
+            key="path_cyrillic",
+            title="Путь к папке Zapret",
+            status="warn" if has_cyr else "ok",
+            detail=(
+                f"Путь содержит кириллицу: {zdir}. Рекомендуется папка вида C:\\zapret"
+                if has_cyr
+                else f"Путь без кириллицы: {zdir}"
+            ),
+        )
+    )
+    onedrive = os.environ.get("OneDrive", "")
+    in_onedrive = bool(onedrive and zdir.lower().startswith(onedrive.lower() + "\\"))
+    items.append(
+        DiagnosticItem(
+            key="onedrive",
+            title="Расположение вне OneDrive",
+            status="error" if in_onedrive else "ok",
+            detail=(
+                "Папка находится внутри OneDrive — это может мешать работе драйвера"
+                if in_onedrive
+                else "Папка не находится в OneDrive"
+            ),
+        )
+    )
+
+    # 2. WinDivert64.sys
+    bin_dir = Path(zdir) / "bin"
+    sys_ok = bin_dir.is_dir() and any(bin_dir.glob("*.sys"))
+    items.append(
+        DiagnosticItem(
+            key="windivert_sys",
+            title="Драйвер WinDivert64.sys",
+            status="ok" if sys_ok else "error",
+            detail="Файл драйвера найден в bin\\" if sys_ok else "WinDivert64.sys не найден (проверьте антивирус!)",
+        )
+    )
+
+    # 3. BFE
+    bfe = query_service_state("BFE")
+    items.append(
+        DiagnosticItem(
+            key="bfe",
+            title="Base Filtering Engine (BFE)",
+            status="ok" if bfe == "RUNNING" else "error",
+            detail="Служба фильтрации запущена" if bfe == "RUNNING" else f"Служба BFE в состоянии {bfe} (обязательна для zapret)",
+        )
+    )
+
+    # 4. System proxy
+    proxy_en = 0
+    proxy_srv = ""
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ) as k:
+            proxy_en, _ = winreg.QueryValueEx(k, "ProxyEnable")
+            try:
+                proxy_srv, _ = winreg.QueryValueEx(k, "ProxyServer")
+            except FileNotFoundError:
+                pass
+    except Exception:
+        pass
+    items.append(
+        DiagnosticItem(
+            key="proxy",
+            title="Системный прокси Windows",
+            status="warn" if proxy_en == 1 else "ok",
+            detail=(
+                f"Включён системный прокси: {proxy_srv}. Убедитесь, что он нужен."
+                if proxy_en == 1
+                else "Системный прокси выключен"
+            ),
+        )
+    )
+
+    # 5. TCP Timestamps
+    rc_tcp, out_tcp, _ = _run_cmd(["netsh", "interface", "tcp", "show", "global"], timeout=8, encoding="oem")
+    ts_ok = rc_tcp == 0 and bool(
+        re.search(r"timestamps\s*:\s*enabled|метки\s+времени.*включен", out_tcp, re.IGNORECASE)
+    )
+    items.append(
+        DiagnosticItem(
+            key="tcp_timestamps",
+            title="TCP Timestamps (RFC 1323)",
+            status="ok" if ts_ok else "warn",
+            detail="Включены" if ts_ok else "Отключены — некоторые стратегии могут работать хуже",
+            fix_action=None if ts_ok else "tcp_timestamps",
+        )
+    )
+
+    # 6. AdGuard
+    adguard = any(
+        (p.info.get("name") or "").lower() == "adguardsvc.exe"
+        for p in psutil.process_iter(["name"])
+    )
+    items.append(
+        DiagnosticItem(
+            key="adguard",
+            title="AdGuard (AdguardSvc.exe)",
+            status="warn" if adguard else "ok",
+            detail="Обнаружен AdguardSvc.exe — может мешать Discord" if adguard else "Конфликтов с AdGuard не обнаружено",
+        )
+    )
+
+    # 7. Network drivers/services conflicts + VPN
+    _, svc_out, _ = _run_cmd(["sc.exe", "query", "state=", "all"], timeout=10, encoding="oem")
+    svc_low = svc_out.lower()
+
+    for key, title, needle, warn_msg in [
+        ("killer", "Службы Killer Network", "killer", "Обнаружены службы Killer — возможен конфликт с WinDivert"),
+        ("intel_conn", "Intel Connectivity Service", "intel", None),
+        ("checkpoint", "Check Point VPN", "trac", None),
+        ("smartbyte", "Dell SmartByte", "smartbyte", "Обнаружен SmartByte — рекомендуется отключить в services.msc"),
+    ]:
+        if key == "intel_conn":
+            found = bool(re.search(r"intel.*connectivity.*network", svc_low))
+            msg = "Обнаружен Intel Connectivity Network Service — конфликтует с zapret"
+        elif key == "checkpoint":
+            found = ("tracsrvw" in svc_low) or ("epwd" in svc_low)
+            msg = "Обнаружены службы Check Point — конфликтуют с zapret"
+        else:
+            found = needle in svc_low
+            msg = warn_msg or ""
+        items.append(
+            DiagnosticItem(
+                key=key,
+                title=title,
+                status="error" if found else "ok",
+                detail=msg if found else "Не обнаружено",
+            )
+        )
+
+    # VPN services
+    vpn_names = []
+    for line in svc_out.splitlines():
+        m_svc = re.search(r"(?:SERVICE_NAME|ИМЯ_СЛУЖБЫ)\s*:\s*(.+)", line, re.IGNORECASE)
+        if m_svc:
+            sname = m_svc.group(1).strip()
+            if re.search(r"vpn|happservice|amnezia|wireguard", sname, re.IGNORECASE):
+                state = query_service_state(sname)
+                vpn_names.append(f"{sname} ({state})")
+    items.append(
+        DiagnosticItem(
+            key="vpn",
+            title="VPN-службы в системе",
+            status="warn" if vpn_names else "ok",
+            detail=(
+                "Найдены VPN-службы: "
+                + ", ".join(vpn_names)
+                + ". Не включайте VPN одновременно с zapret (или используйте split-tunneling)."
+                if vpn_names
+                else "Сторонних VPN-служб не обнаружено"
+            ),
+        )
+    )
+
+    # 8. Secure DNS (DoH) in Windows 11 registry
+    doh_count = 0
+    try:
+        base_path = r"SYSTEM\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base_path) as root_k:
+            sub_cnt = winreg.QueryInfoKey(root_k)[0]
+            for i in range(sub_cnt):
+                sub_name = winreg.EnumKey(root_k, i)
+                try:
+                    with winreg.OpenKey(root_k, f"{sub_name}\\DohInterfaceSettings\\Doh") as sk:
+                        for j in range(winreg.QueryInfoKey(sk)[0]):
+                            ip_k = winreg.EnumKey(sk, j)
+                            with winreg.OpenKey(sk, ip_k) as ip_key:
+                                flags, _ = winreg.QueryValueEx(ip_key, "DohFlags")
+                                if int(flags) > 0:
+                                    doh_count += 1
+                except FileNotFoundError:
+                    pass
+                # Also check direct DohFlags
+                try:
+                    with winreg.OpenKey(root_k, sub_name) as sk2:
+                        flags, _ = winreg.QueryValueEx(sk2, "DohFlags")
+                        if int(flags) > 0:
+                            doh_count += 1
+                except FileNotFoundError:
+                    pass
+    except Exception:
+        pass
+
+    items.append(
+        DiagnosticItem(
+            key="doh",
+            title="Шифрованный DNS (DoH) в Windows",
+            status="ok" if doh_count > 0 else "warn",
+            detail=(
+                f"Настроен DoH на {doh_count} профилях"
+                if doh_count > 0
+                else "Системный DoH не настроен (убедитесь, что Secure DNS включён в браузере, например 1.1.1.1 / 9.9.9.9)"
+            ),
+        )
+    )
+
+    # 9. Hosts youtube check
+    hosts_path = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "drivers" / "etc" / "hosts"
+    yt_in_hosts = False
+    if hosts_path.is_file():
+        htxt = hosts_path.read_text(encoding="utf-8", errors="ignore").lower()
+        for line in htxt.splitlines():
+            s = line.strip()
+            if s and not s.startswith("#") and ("youtube.com" in s or "youtu.be" in s):
+                yt_in_hosts = True
+                break
+    items.append(
+        DiagnosticItem(
+            key="hosts_yt",
+            title="Файл hosts (записи YouTube)",
+            status="warn" if yt_in_hosts else "ok",
+            detail=(
+                "В hosts найдены записи для youtube.com/youtu.be — это может мешать обходу"
+                if yt_in_hosts
+                else "Конфликтующих записей YouTube в hosts нет"
+            ),
+        )
+    )
+
+    # 10. WinDivert orphan & Conflicting bypasses
+    winws_running = len(get_winws_pids()) > 0
+    wd_state = query_service_state("WinDivert")
+    orphan = (not winws_running) and wd_state in ("RUNNING", "STOP_PENDING")
+    items.append(
+        DiagnosticItem(
+            key="windivert_orphan",
+            title="Состояние драйвера WinDivert",
+            status="warn" if orphan else "ok",
+            detail=(
+                f"winws2.exe не запущен, но служба WinDivert в состоянии {wd_state}"
+                if orphan
+                else f"Состояние WinDivert: {wd_state}"
+            ),
+            fix_action="remove_windivert" if orphan else None,
+        )
+    )
+
+    found_conflicts = [s for s in CONFLICTING_SERVICES if query_service_state(s) != "NOT_INSTALLED"]
+    items.append(
+        DiagnosticItem(
+            key="conflicts",
+            title="Конфликтующие обходы DPI",
+            status="error" if found_conflicts else "ok",
+            detail=(
+                f"Найдены конфликтующие службы: {', '.join(found_conflicts)}"
+                if found_conflicts
+                else "Конфликтующих DPI-служб (GoodbyeDPI и др.) не найдено"
+            ),
+            fix_action="remove_conflicts" if found_conflicts else None,
+            fix_data=found_conflicts,
+        )
+    )
+
+    return items
+
+
+def remove_conflicting_services(names: list[str]) -> tuple[bool, str]:
+    if not is_admin():
+        return False, "Нужны права администратора."
+    done = []
+    for name in names:
+        _run_cmd(["net", "stop", name], timeout=10)
+        rc, _, _ = _run_cmd(["sc.exe", "delete", name], timeout=10)
+        done.append(f"{name}: {'удалена' if rc == 0 else 'ошибка'}")
+    for drv in ("WinDivert", "WinDivert14"):
+        _run_cmd(["net", "stop", drv], timeout=10)
+        _run_cmd(["sc.exe", "delete", drv], timeout=10)
+    return True, "; ".join(done)
+
+
+def clear_discord_cache() -> tuple[bool, str]:
+    appdata = os.environ.get("APPDATA", "")
+    variants = [
+        ("Discord.exe", "Discord", os.path.join(appdata, "discord")),
+        ("DiscordPTB.exe", "Discord PTB", os.path.join(appdata, "discordptb")),
+        ("DiscordCanary.exe", "Discord Canary", os.path.join(appdata, "discordcanary")),
+        ("DiscordDevelopment.exe", "Discord Dev", os.path.join(appdata, "discorddevelopment")),
+    ]
+    found_any = False
+    logs: list[str] = []
+    for proc_name, label, base_dir in variants:
+        if not os.path.isdir(base_dir):
+            continue
+        found_any = True
+        _run_cmd(["taskkill.exe", "/IM", proc_name, "/F"], timeout=8)
+        for sub in ("Cache", "Code Cache", "GPUCache"):
+            target = os.path.join(base_dir, sub)
+            if os.path.isdir(target):
+                try:
+                    shutil.rmtree(target)
+                    logs.append(f"{label}/{sub}: очищен")
+                except Exception as exc:
+                    logs.append(f"{label}/{sub}: ошибка ({exc})")
+    if not found_any:
+        return False, "Установленный клиент Discord в %APPDATA% не найден."
+    return True, "\n".join(logs) if logs else "Кэш Discord уже пуст."
+
+
+def _http_get_bytes(
+    url: str,
+    timeout: int = 12,
+    extra_headers: Optional[dict[str, str]] = None,
+) -> bytes:
+    headers = {"Cache-Control": "no-cache", "User-Agent": "Zapret2Manager"}
+    if extra_headers:
+        headers.update(extra_headers)
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+    except Exception:
+        # Build a fresh Request because urlopen mutates proxy state on failure
+        req_direct = urllib.request.Request(url, headers=headers)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req_direct, timeout=timeout) as resp:
+            return resp.read()
+
+
+def parse_version_key(ver: str) -> tuple[tuple[int, int, str], ...]:
+    cleaned = ver.strip().lstrip("vV")
+    parts: list[tuple[int, int, str]] = []
+    for chunk in re.split(r"[._-]+", cleaned):
+        if not chunk:
+            continue
+        m = re.fullmatch(r"(\d+)([a-zA-Z]*)", chunk)
+        if m:
+            num = int(m.group(1))
+            suffix = m.group(2).lower()
+            # Release without suffix (2.0.1) ranks higher than pre-release suffix (2.0.1b)
+            parts.append((num, 1 if not suffix else 0, suffix))
+        else:
+            parts.append((-1, 0, chunk.lower()))
+    return tuple(parts)
+
+
+def is_newer_version(remote: str, local: str) -> bool:
+    rem = remote.strip()
+    loc = local.strip()
+    if not rem:
+        return False
+    if not loc or loc == "?":
+        return True
+    return parse_version_key(rem) > parse_version_key(loc)
+
+
+def get_latest_release_info(zdir: str) -> ReleaseInfo:
+    local_ver = get_local_version(zdir)
+    try:
+        remote_ver = _http_get_bytes(GITHUB_VERSION_URL, timeout=8).decode("utf-8", errors="ignore").strip()
+    except Exception as exc:
+        return ReleaseInfo(
+            local_version=local_ver,
+            remote_version="",
+            update_available=False,
+            release_url="",
+            zip_url="",
+            error=f"Ошибка проверки обновлений: {exc}",
+        )
+
+    if not remote_ver:
+        return ReleaseInfo(
+            local_version=local_ver,
+            remote_version="",
+            update_available=False,
+            release_url="",
+            zip_url="",
+            error="Не удалось прочитать номер версии на GitHub.",
+        )
+
+    rel_url = f"{GITHUB_RELEASE_URL}{remote_ver}"
+    zip_url = GITHUB_ZIP_FALLBACK_TEMPLATE.format(ver=remote_ver)
+    notes = ""
+
+    try:
+        api_raw = _http_get_bytes(
+            GITHUB_API_LATEST_URL,
+            timeout=8,
+            extra_headers={"Accept": "application/vnd.github+json"},
+        )
+        data = json.loads(api_raw.decode("utf-8", errors="ignore"))
+        tag = str(data.get("tag_name") or "").strip()
+        if tag:
+            if is_newer_version(tag, remote_ver):
+                remote_ver = tag
+            rel_url = str(data.get("html_url") or rel_url)
+            notes = str(data.get("body") or "")[:1500]
+            for asset in data.get("assets", []):
+                name = str(asset.get("name") or "").lower()
+                dl = str(asset.get("browser_download_url") or "")
+                if name.endswith(".zip") and dl:
+                    zip_url = dl
+                    break
+    except Exception:
+        pass
+
+    return ReleaseInfo(
+        local_version=local_ver,
+        remote_version=remote_ver,
+        update_available=is_newer_version(remote_ver, local_ver),
+        release_url=rel_url,
+        zip_url=zip_url,
+        release_notes=notes,
+    )
+
+
+def _safe_extract_zip(zip_path: Path, extract_dir: Path) -> Path:
+    extract_resolved = extract_dir.resolve()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        bad = zf.testzip()
+        if bad is not None:
+            raise ValueError(f"Архив повреждён (файл {bad}).")
+        for member in zf.infolist():
+            dest = (extract_resolved / member.filename).resolve()
+            if dest != extract_resolved and extract_resolved not in dest.parents:
+                raise ValueError(f"Небезопасный путь в архиве: {member.filename}")
+        zf.extractall(extract_resolved)
+
+    if validate_zapret_dir(str(extract_resolved)):
+        return extract_resolved
+    for cand in sorted(extract_resolved.rglob("service.bat")):
+        parent = cand.parent
+        if validate_zapret_dir(str(parent)):
+            return parent
+    raise ValueError("В скачанном архиве не найдена структура Zapret 2.0 (service.bat / bin\\winws2.exe / lists).")
+
+
+def apply_zapret_archive(
+    zdir: str,
+    zip_path: Path,
+    status_cb: Optional[Callable[[str], None]] = None,
+    manage_service: bool = True,
+) -> tuple[bool, str]:
+    target = Path(zdir)
+    if not validate_zapret_dir(zdir):
+        return False, "Целевая папка Zapret 2.0.0 не найдена или некорректна."
+
+    def _emit(msg: str) -> None:
+        if status_cb:
+            status_cb(msg)
+
+    prev_strategy, _ = get_service_registry_info()
+    was_installed = manage_service and (query_service_state("zapret") != "NOT_INSTALLED")
+    if was_installed and not is_admin():
+        return False, "Для обновления работающей службы Zapret нужны права администратора."
+
+    with tempfile.TemporaryDirectory(prefix="zapret_upd_") as tmp_root:
+        tmp_path = Path(tmp_root)
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        _emit("Распаковка и проверка архива...")
+        try:
+            src_root = _safe_extract_zip(zip_path, stage_dir)
+        except Exception as exc:
+            return False, f"Ошибка распаковки обновления: {exc}"
+
+        # Snapshot user files and settings
+        user_lists: dict[str, bytes] = {}
+        for fn in ("list-exclude-user.txt", "list-general-user.txt", "ipset-exclude-user.txt"):
+            p = target / "lists" / fn
+            if p.is_file():
+                user_lists[fn] = p.read_bytes()
+
+        yt_ws_bytes = (target / "utils" / "youtube_ws.enabled").read_bytes() if (target / "utils" / "youtube_ws.enabled").is_file() else None
+        gf_bytes = (target / "utils" / "game_filter.enabled").read_bytes() if (target / "utils" / "game_filter.enabled").is_file() else None
+        chk_upd_was_enabled = (target / "utils" / "check_updates.enabled").is_file()
+        chk_upd_bytes = (target / "utils" / "check_updates.enabled").read_bytes() if chk_upd_was_enabled else None
+        prev_ipset_mode, _, _ = get_ipset_info(zdir)
+        vbs_bytes = (target / "Zapret Manager.vbs").read_bytes() if (target / "Zapret Manager.vbs").is_file() else None
+
+        rollback_dir = tmp_path / "rollback"
+        _emit("Создание резервной копии текущей версии...")
+        shutil.copytree(target, rollback_dir)
+
+        if manage_service and (was_installed or get_winws_pids()):
+            _emit("Остановка службы zapret и winws2.exe...")
+            _run_cmd(["net", "stop", "zapret"], timeout=15, encoding="oem")
+            for pname in ("winws.exe", "winws2.exe"):
+                _run_cmd(["taskkill.exe", "/IM", pname, "/F"], timeout=8, encoding="oem")
+            for drv in ("WinDivert", "WinDivert14"):
+                if query_service_state(drv) != "NOT_INSTALLED":
+                    _run_cmd(["net", "stop", drv], timeout=12, encoding="oem")
+            time.sleep(0.8)
+
+        _emit("Установка новых файлов Zapret...")
+        try:
+            for old_bat in target.glob("*.bat"):
+                old_bat.unlink()
+            for sub in ("bin", "lua", "utils", "lists"):
+                sub_dst = target / sub
+                if sub_dst.exists():
+                    shutil.rmtree(sub_dst)
+            for item in src_root.iterdir():
+                dst_item = target / item.name
+                if item.is_dir():
+                    shutil.copytree(item, dst_item, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(item, dst_item)
+
+            # Restore user lists and settings
+            (target / "lists").mkdir(parents=True, exist_ok=True)
+            for fn, raw in user_lists.items():
+                (target / "lists" / fn).write_bytes(raw)
+
+            (target / "utils").mkdir(parents=True, exist_ok=True)
+            if yt_ws_bytes is not None:
+                (target / "utils" / "youtube_ws.enabled").write_bytes(yt_ws_bytes)
+            if gf_bytes is not None:
+                (target / "utils" / "game_filter.enabled").write_bytes(gf_bytes)
+
+            chk_dst = target / "utils" / "check_updates.enabled"
+            if chk_upd_was_enabled and chk_upd_bytes is not None:
+                chk_dst.write_bytes(chk_upd_bytes)
+            elif not chk_upd_was_enabled and chk_dst.exists():
+                chk_dst.unlink()
+
+            if vbs_bytes is not None:
+                (target / "Zapret Manager.vbs").write_bytes(vbs_bytes)
+
+            # Preserve user's IPSet mode while keeping fresh release list in ipset-all.txt.backup
+            new_ipset_mode, _, _ = get_ipset_info(zdir)
+            ipset_file = target / "lists" / "ipset-all.txt"
+            ipset_backup = target / "lists" / "ipset-all.txt.backup"
+            if new_ipset_mode == "loaded" and ipset_file.is_file():
+                shutil.copy2(ipset_file, ipset_backup)
+            if prev_ipset_mode in ("none", "any", "loaded") and prev_ipset_mode != new_ipset_mode:
+                set_ipset_mode(zdir, prev_ipset_mode)
+
+        except Exception as exc:
+            _emit("Ошибка записи — откат к предыдущей версии...")
+            for item in list(target.iterdir()):
+                if item.is_dir():
+                    shutil.rmtree(item, ignore_errors=True)
+                else:
+                    try:
+                        item.unlink()
+                    except OSError:
+                        pass
+            shutil.copytree(rollback_dir, target, dirs_exist_ok=True)
+            return False, f"Обновление отменено (выполнен откат): {exc}"
+
+    new_ver = get_local_version(zdir)
+    if manage_service and was_installed:
+        _emit("Переустановка службы zapret...")
+        available = list_strategies(zdir)
+        chosen_bat = f"{prev_strategy}.bat" if prev_strategy and f"{prev_strategy}.bat" in available else (
+            "general.bat" if "general.bat" in available else (available[0] if available else "")
+        )
+        if not chosen_bat:
+            return False, f"Файлы обновлены до {new_ver}, но не найден .bat-файл для запуска службы."
+        ok_inst, msg_inst = install_service(zdir, chosen_bat)
+        if not ok_inst:
+            return False, f"Файлы обновлены до {new_ver}, но служба не запустилась: {msg_inst}"
+        fallback_note = ""
+        if prev_strategy and chosen_bat != f"{prev_strategy}.bat":
+            fallback_note = f" (стратегия «{prev_strategy}» отсутствует в новой версии, выбрана {chosen_bat})"
+        return True, f"Zapret обновлён до версии {new_ver}{fallback_note}. Пользовательские списки, настройки и служба сохранены и запущены."
+
+    return True, f"Zapret обновлён до версии {new_ver}. Пользовательские списки и настройки сохранены."
+
+
+def download_and_update_zapret(
+    zdir: str,
+    release: ReleaseInfo,
+    status_cb: Optional[Callable[[str], None]] = None,
+) -> tuple[bool, str]:
+    if not release.zip_url:
+        return False, "Не указана ссылка на ZIP-архив релиза."
+    if status_cb:
+        status_cb(f"Скачивание релиза {release.remote_version}...")
+    try:
+        payload = _http_get_bytes(release.zip_url, timeout=60)
+    except Exception as exc:
+        return False, f"Не удалось скачать архив обновления: {exc}"
+
+    if len(payload) < 1024 or not payload.startswith(b"PK"):
+        return False, "Скачанный файл не является корректным ZIP-архивом."
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".zip") as tf:
+        tf.write(payload)
+        tmp_zip = Path(tf.name)
+    try:
+        return apply_zapret_archive(zdir, tmp_zip, status_cb=status_cb, manage_service=True)
+    finally:
+        try:
+            tmp_zip.unlink()
+        except OSError:
+            pass
+
+
+def check_github_updates(zdir: str) -> tuple[bool, str, Optional[str]]:
+    rel = get_latest_release_info(zdir)
+    if rel.error:
+        return False, rel.error, None
+    if not rel.update_available:
+        return True, f"Установлена актуальная версия: {rel.local_version}", None
+    return True, f"Доступна новая версия: {rel.remote_version} (у вас {rel.local_version})", rel.release_url
+
+
+def update_ipset_list(zdir: str) -> tuple[bool, str]:
+    list_file = Path(zdir) / "lists" / "ipset-all.txt"
+    backup_file = Path(zdir) / "lists" / "ipset-all.txt.backup"
+    list_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        content = _http_get_bytes(GITHUB_IPSET_URL, timeout=15).decode("utf-8", errors="ignore")
+        if not content.strip():
+            return False, "Получен пустой список IPSet."
+        list_file.write_text(content, encoding="utf-8")
+        shutil.copy2(list_file, backup_file)
+        lines_cnt = len([l for l in content.splitlines() if l.strip()])
+        return True, f"Список ipset-all.txt обновлён ({lines_cnt} записей, режим «loaded»)."
+    except Exception as exc:
+        return False, f"Не удалось скачать ipset-service.txt: {exc}"
+
+
+def check_hosts_status() -> tuple[bool, str, str]:
+    hosts_path = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "drivers" / "etc" / "hosts"
+    try:
+        remote_txt = _http_get_bytes(
+            f"{GITHUB_HOSTS_URL}?t={int(time.time())}",
+            timeout=10,
+        ).decode("utf-8", errors="ignore")
+    except Exception as exc:
+        return False, f"Не удалось загрузить эталонный файл hosts с GitHub: {exc}", ""
+
+    remote_lines = [l.strip() for l in remote_txt.splitlines() if l.strip()]
+    if not remote_lines:
+        return False, "Эталонный hosts пуст.", ""
+
+    local_txt = hosts_path.read_text(encoding="utf-8", errors="ignore") if hosts_path.is_file() else ""
+    first_ok = remote_lines[0] in local_txt
+    last_ok = remote_lines[-1] in local_txt
+    if first_ok and last_ok:
+        return True, "Системный файл hosts актуален (записи из репозитория присутствуют).", remote_txt
+    missing = [l for l in remote_lines if l not in local_txt and not l.startswith("#")]
+    return True, f"Файл hosts устарел или неполный (отсутствует строк: {len(missing)}).", remote_txt
+
+
+def apply_hosts_missing_lines(remote_txt: str) -> tuple[bool, str]:
+    if not is_admin():
+        return False, "Для изменения системного файла hosts нужны права администратора."
+    hosts_path = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "drivers" / "etc" / "hosts"
+    backup_path = hosts_path.with_name("hosts.zapret-backup")
+    local_txt = hosts_path.read_text(encoding="utf-8", errors="ignore") if hosts_path.is_file() else ""
+    shutil.copy2(hosts_path, backup_path)
+
+    existing = set(l.strip() for l in local_txt.splitlines() if l.strip())
+    to_add = [l.strip() for l in remote_txt.splitlines() if l.strip() and l.strip() not in existing]
+    if not to_add:
+        return True, "Все записи уже присутствуют в hosts."
+
+    addition = "\n# Added by Zapret 2.0 Manager\n" + "\n".join(to_add) + "\n"
+    with hosts_path.open("a", encoding="utf-8") as f:
+        if local_txt and not local_txt.endswith("\n"):
+            f.write("\n")
+        f.write(addition)
+    return True, f"Добавлено {len(to_add)} записей в hosts (резервная копия: hosts.zapret-backup)."
+
+
+def run_quick_connectivity_test(zdir: str) -> list[ConnectivityResult]:
+    targets: list[tuple[str, str]] = [
+        ("YouTube", "https://www.youtube.com"),
+        ("YouTube CDN", "https://i.ytimg.com"),
+        ("Discord", "https://discord.com"),
+        ("Discord Gateway", "https://gateway.discord.gg"),
+        ("Google", "https://www.google.com"),
+        ("GitHub", "https://github.com"),
+        ("Cloudflare", "https://www.cloudflare.com"),
+    ]
+    user_domains = [
+        l.strip().lstrip("^")
+        for l in read_list_file(zdir, "list-general-user.txt").splitlines()
+        if l.strip() and not l.strip().startswith("#") and l.strip() != "domain.example.abc"
+    ]
+    for dom in user_domains[:6]:
+        targets.append((dom, f"https://{dom}"))
+
+    def _probe(name: str, url: str) -> ConnectivityResult:
+        rc, out, err = _run_cmd(
+            [
+                "curl.exe",
+                "-s",
+                "-o",
+                "NUL",
+                "-w",
+                "%{http_code} %{time_total}",
+                "--connect-timeout",
+                "3",
+                "-m",
+                "5",
+                url,
+            ],
+            timeout=7,
+        )
+        parts = out.split()
+        code = parts[0] if len(parts) >= 1 else "000"
+        try:
+            sec = float(parts[1]) if len(parts) >= 2 else 0.0
+        except ValueError:
+            sec = 0.0
+        ok = rc == 0 and code != "000"
+        detail = "Доступен" if ok else (err or f"Таймаут / ошибка (rc={rc})")
+        return ConnectivityResult(name=name, url=url, http_code=code, time_sec=sec, ok=ok, detail=detail)
+
+    results: list[ConnectivityResult] = []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = {pool.submit(_probe, n, u): idx for idx, (n, u) in enumerate(targets)}
+        ordered: dict[int, ConnectivityResult] = {}
+        for fut in as_completed(futs):
+            ordered[futs[fut]] = fut.result()
+        for i in range(len(targets)):
+            results.append(ordered[i])
+    return results
+
+
+def launch_ps1_tests(zdir: str) -> tuple[bool, str]:
+    ps_script = Path(zdir) / "utils" / "test zapret.ps1"
+    if not ps_script.is_file():
+        return False, f"Скрипт тестов не найден: {ps_script}"
+    rc = ctypes.windll.shell32.ShellExecuteW(
+        None,
+        "runas" if not is_admin() else "open",
+        "powershell.exe",
+        f'-NoProfile -ExecutionPolicy Bypass -File "{ps_script}"',
+        zdir,
+        1,
+    )
+    if rc > 32:
+        return True, "Окно полного тестирования PowerShell (test zapret.ps1) запущено."
+    return False, f"Не удалось запустить PowerShell (код {rc})."
+
+
+def copy_zapret_to_safe_dir(
+    src_zdir: str,
+    dst_dir: Optional[str] = None,
+) -> tuple[bool, str, str]:
+    """Copy Zapret 2.0.0 to a safe non-Cyrillic/non-OneDrive path, preserving user lists."""
+    src = Path(src_zdir)
+    dst = Path(dst_dir) if dst_dir else SAFE_SYSTEM_ZAPRET_DIR
+    if not validate_zapret_dir(str(src)):
+        return False, str(dst), "Исходная папка Zapret 2.0.0 некорректна."
+
+    try:
+        if src.resolve() == dst.resolve():
+            return True, str(dst), "Zapret уже находится в безопасной папке."
+    except OSError:
+        pass
+
+    user_list_names = (
+        "list-exclude-user.txt",
+        "list-general-user.txt",
+        "ipset-exclude-user.txt",
+    )
+    preserved: dict[str, bytes] = {}
+    if dst.is_dir():
+        for uname in user_list_names:
+            upath = dst / "lists" / uname
+            if upath.is_file():
+                raw = upath.read_bytes()
+                txt = raw.decode("utf-8", errors="ignore").strip()
+                if txt and txt not in (
+                    "domain.example.abc",
+                    "# Never leave this file empty\ndomain.example.abc",
+                    "203.0.113.113/32",
+                ):
+                    preserved[uname] = raw
+
+    try:
+        dst.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src, dst, dirs_exist_ok=True)
+        for uname, raw in preserved.items():
+            (dst / "lists" / uname).write_bytes(raw)
+        return True, str(dst.resolve()), f"Zapret 2.0.0 скопирован в безопасную папку: {dst}"
+    except Exception as exc:
+        return False, str(dst), f"Не удалось скопировать Zapret в {dst}: {exc}"
+
+
+# ------------------------------------------------------------------ Windows 11 DoH
+DOH_PROVIDERS: dict[str, tuple[str, tuple[str, str], str]] = {
+    "cloudflare": ("Cloudflare (1.1.1.1)", ("1.1.1.1", "1.0.0.1"), "https://cloudflare-dns.com/dns-query"),
+    "quad9": ("Quad9 (9.9.9.9)", ("9.9.9.9", "149.112.112.112"), "https://dns.quad9.net/dns-query"),
+    "google": ("Google (8.8.8.8)", ("8.8.8.8", "8.8.4.4"), "https://dns.google/dns-query"),
+}
+
+
+def configure_windows_doh(provider: str = "cloudflare") -> tuple[bool, str]:
+    if not is_admin():
+        return False, "Для настройки системного DNS (DoH) нужны права администратора."
+    key = provider.lower().strip()
+    if key not in DOH_PROVIDERS:
+        return False, f"Неизвестный DNS-провайдер: {provider}"
+
+    label, (ip1, ip2), tpl = DOH_PROVIDERS[key]
+    ps_script = f"""
+$ErrorActionPreference = 'Stop'
+$adapters = @(Get-NetIPConfiguration | Where-Object {{ $_.NetAdapter.Status -eq 'Up' -and $_.IPv4DefaultGateway }})
+if ($adapters.Count -eq 0) {{ throw 'Не найдено активных сетевых адаптеров с интернетом.' }}
+foreach ($ip in @('{ip1}', '{ip2}')) {{
+    $existing = Get-DnsClientDohServerAddress -ServerAddress $ip -ErrorAction SilentlyContinue
+    if ($existing) {{
+        Set-DnsClientDohServerAddress -ServerAddress $ip -DohTemplate '{tpl}' -AutoUpgrade $true -AllowFallbackToUdp $true | Out-Null
+    }} else {{
+        Add-DnsClientDohServerAddress -ServerAddress $ip -DohTemplate '{tpl}' -AutoUpgrade $true -AllowFallbackToUdp $true | Out-Null
+    }}
+}}
+$names = @()
+foreach ($a in $adapters) {{
+    Set-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -ServerAddresses @('{ip1}', '{ip2}')
+    $names += $a.InterfaceAlias
+}}
+ipconfig /flushdns | Out-Null
+Write-Output ($names -join ', ')
+"""
+    rc, out, err = _run_cmd(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+        timeout=20,
+        encoding="oem",
+    )
+    if rc == 0:
+        return True, f"Шифрованный DNS (DoH) {label} включён на адаптерах: {out or 'активных'}."
+    return False, f"Не удалось настроить DoH: {err or out}"
+
+
+def reset_windows_dns_dhcp() -> tuple[bool, str]:
+    if not is_admin():
+        return False, "Для сброса DNS нужны права администратора."
+    ps_script = """
+$ErrorActionPreference = 'Stop'
+$adapters = @(Get-NetIPConfiguration | Where-Object { $_.NetAdapter.Status -eq 'Up' -and $_.IPv4DefaultGateway })
+if ($adapters.Count -eq 0) { throw 'Не найдено активных сетевых адаптеров.' }
+$names = @()
+foreach ($a in $adapters) {
+    Set-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -ResetServerAddresses
+    $names += $a.InterfaceAlias
+}
+ipconfig /flushdns | Out-Null
+Write-Output ($names -join ', ')
+"""
+    rc, out, err = _run_cmd(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+        timeout=20,
+        encoding="oem",
+    )
+    if rc == 0:
+        return True, f"DNS сброшен на автоматический (DHCP) для адаптеров: {out or 'активных'}."
+    return False, f"Не удалось сбросить DNS: {err or out}"
+
+
+# ------------------------------------------------------------------ Auto-Strategy Benchmark
+@dataclass
+class StrategyBenchResult:
+    bat_name: str
+    ok_count: int
+    total_count: int
+    avg_ms: int
+    details: str
+
+
+QUICK_BENCH_PREFERENCE: tuple[str, ...] = (
+    "general (FAKE TLS AUTO ALT3).bat",
+    "general (FAKE TLS AUTO ALT4).bat",
+    "general (FAKE TLS AUTO ALT2).bat",
+    "general (FAKE TLS AUTO).bat",
+    "general (ALT11).bat",
+    "general (ALT14).bat",
+    "general (ALT).bat",
+    "general (SIMPLE FAKE).bat",
+    "general (EXP).bat",
+    "general.bat",
+)
+
+
+def select_benchmark_strategies(zdir: str, full: bool = False) -> list[str]:
+    all_strats = list_strategies(zdir)
+    if full:
+        return all_strats
+    avail = set(all_strats)
+    picked = [s for s in QUICK_BENCH_PREFERENCE if s in avail]
+    for s in all_strats:
+        if len(picked) >= 10:
+            break
+        if s not in picked:
+            picked.append(s)
+    return picked
+
+
+def rank_strategy_results(results: list[StrategyBenchResult]) -> list[StrategyBenchResult]:
+    return sorted(
+        results,
+        key=lambda r: (-r.ok_count, r.avg_ms if r.avg_ms > 0 else 999999, r.bat_name.lower()),
+    )
+
+
+def _probe_url_quick(url: str) -> tuple[bool, float]:
+    rc, out, _ = _run_cmd(
+        [
+            "curl.exe",
+            "--noproxy",
+            "*",
+            "-s",
+            "-o",
+            "NUL",
+            "-w",
+            "%{http_code} %{time_total}",
+            "--connect-timeout",
+            "2.5",
+            "-m",
+            "4",
+            url,
+        ],
+        timeout=6,
+    )
+    parts = out.split()
+    code = parts[0] if parts else "000"
+    try:
+        sec = float(parts[1]) if len(parts) >= 2 else 0.0
+    except ValueError:
+        sec = 0.0
+    return (rc == 0 and code != "000"), sec
+
+
+def benchmark_strategies(
+    zdir: str,
+    strategies: list[str],
+    cancel_event: threading.Event,
+    on_result: Optional[Callable[[int, int, StrategyBenchResult], None]] = None,
+) -> tuple[bool, list[StrategyBenchResult], str]:
+    if not is_admin():
+        return False, [], "Для автоподбора стратегии нужны права администратора."
+    if not validate_zapret_dir(zdir):
+        return False, [], "Указана некорректная папка Zapret 2.0.0."
+    if not strategies:
+        return False, [], "Не найдено ни одной стратегии для проверки."
+
+    targets: list[tuple[str, str]] = [
+        ("YouTube", "https://www.youtube.com"),
+        ("YT-CDN", "https://i.ytimg.com"),
+        ("Discord", "https://discord.com"),
+        ("DC-GW", "https://gateway.discord.gg"),
+        ("CF", "https://www.cloudflare.com"),
+    ]
+    user_domains = [
+        l.strip().lstrip("^")
+        for l in read_list_file(zdir, "list-general-user.txt").splitlines()
+        if l.strip() and not l.strip().startswith("#") and l.strip() != "domain.example.abc"
+    ]
+    for dom in user_domains[:2]:
+        targets.append((dom, f"https://{dom}"))
+
+    was_running = query_service_state("zapret") == "RUNNING"
+    if was_running or get_winws_pids():
+        pause_service()
+        time.sleep(0.4)
+
+    bin_dir = Path(zdir) / "bin"
+    bin_exe = bin_dir / "winws2.exe"
+    results: list[StrategyBenchResult] = []
+    total = len(strategies)
+
+    try:
+        for idx, bat_name in enumerate(strategies):
+            if cancel_event.is_set():
+                break
+
+            try:
+                raw_args = parse_strategy_bat(zdir, bat_name)
+                proc = subprocess.Popen(
+                    f'"{bin_exe}" {raw_args}',
+                    cwd=str(bin_dir),
+                    creationflags=CREATE_NO_WINDOW,
+                )
+            except Exception as exc:
+                res = StrategyBenchResult(bat_name, 0, len(targets), 0, f"Ошибка запуска: {exc}")
+                results.append(res)
+                if on_result:
+                    on_result(idx + 1, total, res)
+                continue
+
+            try:
+                time.sleep(0.9)
+                if proc.poll() is not None:
+                    res = StrategyBenchResult(bat_name, 0, len(targets), 0, "winws2.exe завершился сразу")
+                else:
+                    ok_times: list[float] = []
+                    failed_names: list[str] = []
+                    with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+                        futs = {pool.submit(_probe_url_quick, u): name for name, u in targets}
+                        for fut in as_completed(futs):
+                            t_name = futs[fut]
+                            ok_p, sec = fut.result()
+                            if ok_p:
+                                ok_times.append(sec)
+                            else:
+                                failed_names.append(t_name)
+                    avg_ms = int(round((sum(ok_times) / len(ok_times)) * 1000)) if ok_times else 0
+                    det = (
+                        "Все цели доступны"
+                        if not failed_names
+                        else f"Не ответили: {', '.join(sorted(failed_names))}"
+                    )
+                    res = StrategyBenchResult(bat_name, len(ok_times), len(targets), avg_ms, det)
+            finally:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                time.sleep(0.25)
+
+            results.append(res)
+            if on_result:
+                on_result(idx + 1, total, res)
+    finally:
+        for pname in ("winws.exe", "winws2.exe"):
+            _run_cmd(["taskkill.exe", "/IM", pname, "/F"], timeout=6, encoding="oem")
+        if was_running:
+            resume_service()
+
+    ranked = rank_strategy_results(results)
+    if cancel_event.is_set():
+        return True, ranked, f"Подбор остановлен пользователем (проверено {len(results)} из {total})."
+    best = ranked[0] if ranked else None
+    summary = (
+        f"Лучшая стратегия: {best.bat_name} ({best.ok_count}/{best.total_count}, {best.avg_ms} мс)."
+        if best
+        else "Проверка завершена."
+    )
+    return True, ranked, summary
+
+
+# ------------------------------------------------------------------ Sanitized Diagnostic Report
+def sanitize_report_text(text: str) -> str:
+    out = text
+    home = str(Path.home())
+    if home:
+        out = re.sub(re.escape(home), "%USERPROFILE%", out, flags=re.IGNORECASE)
+    user_name = os.environ.get("USERNAME", "").strip()
+    if user_name and len(user_name) >= 2:
+        out = re.sub(rf"([\\/])Users([\\/]){re.escape(user_name)}(?=[\\/]|$)", r"\1Users\2%USERNAME%", out, flags=re.IGNORECASE)
+    out = re.sub(r"(secret\s*=\s*(?:dd)?)[0-9a-fA-F]{16,64}", r"\1<hidden>", out, flags=re.IGNORECASE)
+    out = re.sub(r'("secret"\s*:\s*")[^"]+(")', r"\1<hidden>\2", out, flags=re.IGNORECASE)
+    return out
+
+
+def build_diagnostic_report(
+    zdir: str,
+    tg_status: Any = None,
+    diag_items: Optional[list[DiagnosticItem]] = None,
+    test_results: Optional[list[ConnectivityResult]] = None,
+) -> str:
+    st = get_status(zdir)
+    gf = get_game_filter(zdir)
+    yt = get_youtube_ws(zdir)
+    ip_mode, ip_lines, _ = get_ipset_info(zdir)
+
+    lines = [
+        f"=== ZapretManager v{APP_VERSION} Report ===",
+        f"OS: Windows {platform.release()} ({platform.version()}) | Admin: {st.is_admin}",
+        f"Zapret: v{st.local_version} | Service: {st.zapret_service_state} | WinDivert: {st.windivert_state}",
+        f"Strategy: {st.active_strategy or 'none'} | winws2 PIDs: {st.winws_pids or 'none'}",
+        f"Modes: YouTubeWS={yt}, IPSet={ip_mode}({ip_lines}), GameFilter={gf.mode}",
+        f"ZapretDir: {zdir}",
+    ]
+    if tg_status is not None:
+        lines.append(
+            f"TG WS Proxy: running={tg_status.running}, ver=v{tg_status.local_version}, "
+            f"addr={tg_status.host}:{tg_status.port}, port_open={tg_status.port_open}, "
+            f"stats={tg_status.stats_line or 'n/a'}"
+        )
+    if diag_items:
+        lines.append("--- Diagnostics ---")
+        for it in diag_items:
+            lines.append(f"[{it.status.upper()}] {it.title}: {it.detail}")
+    if test_results:
+        lines.append("--- Connectivity ---")
+        for r in test_results:
+            lines.append(f"{r.name}: HTTP {r.http_code} ({r.time_sec:.2f}s) - {r.detail}")
+
+    return sanitize_report_text("\n".join(lines))

@@ -1,0 +1,283 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+try:
+    import winreg
+except ImportError:  # pragma: no cover
+    winreg = None  # type: ignore[assignment]
+
+
+def get_app_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[2]
+
+
+PROJECT_DIR = get_app_dir()
+CONFIG_PATH = PROJECT_DIR / "app_config.json"
+DEFAULT_ZAPRET_DIR = ""
+SAFE_SYSTEM_ZAPRET_DIR = (
+    Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "Zapret2Manager" / "zapret"
+)
+
+
+def _is_valid_zapret_dir(p: Path) -> bool:
+    return (
+        p.is_dir()
+        and (p / "service.bat").is_file()
+        and (p / "bin" / "winws2.exe").is_file()
+        and (p / "lists").is_dir()
+    )
+
+
+def get_bundled_zapret_dir() -> Optional[Path]:
+    candidate = get_app_dir() / "zapret"
+    if _is_valid_zapret_dir(candidate):
+        return candidate.resolve()
+    return None
+
+
+def is_path_risky_for_service(path_str: str) -> tuple[bool, str]:
+    if not path_str or not path_str.strip():
+        return False, ""
+    reasons: list[str] = []
+    if re.search(r"[а-яА-ЯёЁ]", path_str):
+        reasons.append("путь содержит кириллицу")
+    onedrive = os.environ.get("OneDrive", "").strip()
+    if onedrive:
+        norm_p = os.path.normcase(os.path.abspath(path_str))
+        norm_od = os.path.normcase(os.path.abspath(onedrive))
+        if norm_p == norm_od or norm_p.startswith(norm_od + os.sep):
+            reasons.append("папка находится внутри OneDrive")
+    if reasons:
+        return True, " и ".join(reasons)
+    return False, ""
+
+
+def detect_zapret_dir() -> str:
+    # 1) Bundled Zapret 2.0.0 inside app directory (portable distribution)
+    bundled = get_bundled_zapret_dir()
+    if bundled is not None:
+        return str(bundled)
+
+    # 2) Safe system copy (e.g. C:\ProgramData\Zapret2Manager\zapret)
+    if _is_valid_zapret_dir(SAFE_SYSTEM_ZAPRET_DIR):
+        return str(SAFE_SYSTEM_ZAPRET_DIR.resolve())
+
+    # 3) Installed zapret service ImagePath in registry
+    if winreg is not None:
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Services\zapret",
+            ) as key:
+                image_path, _ = winreg.QueryValueEx(key, "ImagePath")
+                m = re.search(r'"?([^"]+?)\\bin\\winws2\.exe', str(image_path), re.IGNORECASE)
+                if m:
+                    candidate = Path(m.group(1))
+                    if _is_valid_zapret_dir(candidate):
+                        return str(candidate.resolve())
+        except OSError:
+            pass
+
+    # 4) Search common locations (app dir, parent, Downloads, Desktop, C:\)
+    app_dir = get_app_dir()
+    bases = [
+        app_dir,
+        app_dir.parent,
+        Path.home() / "Downloads",
+        Path.home() / "Desktop",
+        Path("C:/"),
+    ]
+    seen: set[Path] = set()
+    for base in bases:
+        try:
+            base_resolved = base.resolve()
+        except OSError:
+            continue
+        if base_resolved in seen or not base_resolved.is_dir():
+            continue
+        seen.add(base_resolved)
+
+        if base in (app_dir, app_dir.parent) and _is_valid_zapret_dir(base_resolved):
+            return str(base_resolved)
+
+        try:
+            subdirs = sorted(
+                (d for d in base_resolved.iterdir() if d.is_dir() and "zapret" in d.name.lower()),
+                key=lambda p: p.name.lower(),
+            )
+        except OSError:
+            continue
+
+        for sub in subdirs:
+            if _is_valid_zapret_dir(sub):
+                return str(sub.resolve())
+            try:
+                nested = sorted(
+                    (d for d in sub.iterdir() if d.is_dir() and "zapret" in d.name.lower()),
+                    key=lambda p: p.name.lower(),
+                )
+            except OSError:
+                continue
+            for n in nested:
+                if _is_valid_zapret_dir(n):
+                    return str(n.resolve())
+
+    return ""
+
+
+def get_bundled_tg_proxy_exe() -> Optional[Path]:
+    candidate = get_app_dir() / "tg-proxy" / "TgWsProxy_windows.exe"
+    if candidate.is_file():
+        return candidate.resolve()
+    return None
+
+
+def detect_tg_proxy_exe() -> str:
+    # 1) Bundled tg-proxy\TgWsProxy_windows.exe inside portable app dir
+    bundled = get_bundled_tg_proxy_exe()
+    if bundled is not None:
+        return str(bundled)
+
+    # 2) Currently running TgWsProxy process
+    try:
+        import psutil
+
+        for proc in psutil.process_iter(["name", "exe"]):
+            try:
+                name = (proc.info.get("name") or "").lower()
+                exe = proc.info.get("exe") or ""
+                if "tgwsproxy" in name and exe and Path(exe).is_file():
+                    return str(Path(exe).resolve())
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                continue
+    except Exception:
+        pass
+
+    # 3) Autostart registry entry HKCU\...\Run\TgWsProxy
+    if winreg is not None:
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Run",
+            ) as key:
+                val, _ = winreg.QueryValueEx(key, "TgWsProxy")
+                raw = str(val).strip().strip('"')
+                if raw:
+                    cand = Path(raw.split('" ')[0].strip('"'))
+                    if cand.is_file():
+                        return str(cand.resolve())
+        except OSError:
+            pass
+
+    # 4) Dev vendor copy
+    dev_cand = get_app_dir() / "vendor" / "tg-proxy" / "TgWsProxy_windows.exe"
+    if dev_cand.is_file():
+        return str(dev_cand.resolve())
+
+    # 5) Common Downloads paths
+    dl = Path.home() / "Downloads"
+    for fname in ("TgWsProxy_windows.exe", "TgWsProxy.exe"):
+        cand = dl / fname
+        if cand.is_file():
+            return str(cand.resolve())
+
+    return ""
+
+
+@dataclass
+class AppConfig:
+    zapret_dir: str = DEFAULT_ZAPRET_DIR
+    minimize_to_tray: bool = True
+    start_minimized: bool = False
+    auto_check_updates: bool = True
+    tg_proxy_exe: str = ""
+    window_width: int = 1180
+    window_height: int = 780
+    window_x: Optional[int] = None
+    window_y: Optional[int] = None
+    last_tab: int = 0
+
+
+def _clamp_int(val: Any, default: int, min_val: int, max_val: int) -> int:
+    try:
+        num = int(val)
+    except (TypeError, ValueError):
+        return default
+    return max(min_val, min(max_val, num))
+
+
+def _optional_int(val: Any) -> Optional[int]:
+    if val is None:
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def load_config(path: Path = CONFIG_PATH) -> AppConfig:
+    if not path.exists():
+        cfg = AppConfig(
+            zapret_dir=detect_zapret_dir(),
+            tg_proxy_exe=detect_tg_proxy_exe(),
+        )
+        try:
+            save_config(cfg, path)
+        except OSError:
+            pass
+        return cfg
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        zdir = str(raw.get("zapret_dir", ""))
+        tg_exe = str(raw.get("tg_proxy_exe", ""))
+        cfg = AppConfig(
+            zapret_dir=zdir,
+            minimize_to_tray=bool(raw.get("minimize_to_tray", True)),
+            start_minimized=bool(raw.get("start_minimized", False)),
+            auto_check_updates=bool(raw.get("auto_check_updates", True)),
+            tg_proxy_exe=tg_exe,
+            window_width=_clamp_int(raw.get("window_width"), 1180, 960, 3840),
+            window_height=_clamp_int(raw.get("window_height"), 780, 640, 2160),
+            window_x=_optional_int(raw.get("window_x")),
+            window_y=_optional_int(raw.get("window_y")),
+            last_tab=_clamp_int(raw.get("last_tab"), 0, 0, 5),
+        )
+        changed = False
+        if not cfg.zapret_dir or not _is_valid_zapret_dir(Path(cfg.zapret_dir)):
+            detected = detect_zapret_dir()
+            if detected:
+                cfg.zapret_dir = detected
+                changed = True
+        if not cfg.tg_proxy_exe or not Path(cfg.tg_proxy_exe).is_file():
+            detected_tg = detect_tg_proxy_exe()
+            if detected_tg:
+                cfg.tg_proxy_exe = detected_tg
+                changed = True
+        if changed:
+            try:
+                save_config(cfg, path)
+            except OSError:
+                pass
+        return cfg
+    except Exception:
+        return AppConfig(
+            zapret_dir=detect_zapret_dir(),
+            tg_proxy_exe=detect_tg_proxy_exe(),
+        )
+
+
+def save_config(cfg: AppConfig, path: Path = CONFIG_PATH) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(asdict(cfg), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
