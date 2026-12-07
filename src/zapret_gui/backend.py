@@ -27,9 +27,11 @@ from typing import Any, Callable, Optional
 import psutil
 
 from . import APP_VERSION
-from .config import SAFE_SYSTEM_ZAPRET_DIR
+from .config import SAFE_SYSTEM_ZAPRET_DIR, get_app_dir
 
 CREATE_NO_WINDOW = 0x08000000
+DETACHED_PROCESS = 0x00000008
+CREATE_NEW_PROCESS_GROUP = 0x00000200
 
 CONFLICTING_SERVICES = ("GoodbyeDPI", "discordfix_zapret", "winws1", "winws2")
 
@@ -66,6 +68,19 @@ GITHUB_IPSET_URL = (
 GITHUB_HOSTS_URL = (
     "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/refs/heads/main/.service/hosts"
 )
+APP_GITHUB_API_LATEST = "https://api.github.com/repos/NixonEs/ZapretManager/releases/latest"
+APP_GITHUB_RELEASE_URL = "https://github.com/NixonEs/ZapretManager/releases/tag/"
+
+
+@dataclass
+class AppReleaseInfo:
+    local_version: str
+    remote_version: str
+    update_available: bool
+    release_url: str
+    zip_url: str
+    release_notes: str = ""
+    error: str = ""
 
 
 @dataclass
@@ -1305,7 +1320,7 @@ def get_latest_release_info(zdir: str) -> ReleaseInfo:
     )
 
 
-def _safe_extract_zip(zip_path: Path, extract_dir: Path) -> Path:
+def _extract_zip_checked(zip_path: Path, extract_dir: Path) -> Path:
     extract_resolved = extract_dir.resolve()
     with zipfile.ZipFile(zip_path, "r") as zf:
         bad = zf.testzip()
@@ -1316,6 +1331,11 @@ def _safe_extract_zip(zip_path: Path, extract_dir: Path) -> Path:
             if dest != extract_resolved and extract_resolved not in dest.parents:
                 raise ValueError(f"Небезопасный путь в архиве: {member.filename}")
         zf.extractall(extract_resolved)
+    return extract_resolved
+
+
+def _safe_extract_zip(zip_path: Path, extract_dir: Path) -> Path:
+    extract_resolved = _extract_zip_checked(zip_path, extract_dir)
 
     if validate_zapret_dir(str(extract_resolved)):
         return extract_resolved
@@ -1981,3 +2001,167 @@ def build_diagnostic_report(
             lines.append(f"{r.name}: HTTP {r.http_code} ({r.time_sec:.2f}s) - {r.detail}")
 
     return sanitize_report_text("\n".join(lines))
+
+
+# ------------------------------------------------------------------ App Self-Auto-Update
+def parse_app_release_payload(data: dict[str, Any], local_version: str = APP_VERSION) -> AppReleaseInfo:
+    tag = str(data.get("tag_name") or "").strip()
+    remote_ver = tag.lstrip("vV")
+    rel_url = str(data.get("html_url") or (f"{APP_GITHUB_RELEASE_URL}{tag}" if tag else APP_GITHUB_RELEASE_URL))
+    notes = str(data.get("body") or "").strip()[:400]
+
+    zip_url = ""
+    fallback_zip = ""
+    for asset in data.get("assets", []):
+        name = str(asset.get("name") or "").lower()
+        dl = str(asset.get("browser_download_url") or "")
+        if name.endswith(".zip") and dl:
+            if "zapretmanager" in name:
+                zip_url = dl
+                break
+            if not fallback_zip:
+                fallback_zip = dl
+    if not zip_url:
+        zip_url = fallback_zip
+
+    if not remote_ver:
+        return AppReleaseInfo(
+            local_version=local_version,
+            remote_version="",
+            update_available=False,
+            release_url=rel_url,
+            zip_url=zip_url,
+            release_notes=notes,
+            error="Не удалось прочитать тег версии ZapretManager на GitHub.",
+        )
+
+    return AppReleaseInfo(
+        local_version=local_version,
+        remote_version=remote_ver,
+        update_available=is_newer_version(remote_ver, local_version),
+        release_url=rel_url,
+        zip_url=zip_url,
+        release_notes=notes,
+    )
+
+
+def get_latest_app_release() -> AppReleaseInfo:
+    try:
+        raw = _http_get_bytes(
+            APP_GITHUB_API_LATEST,
+            timeout=8,
+            extra_headers={"Accept": "application/vnd.github+json"},
+        )
+        data = json.loads(raw.decode("utf-8", errors="ignore"))
+        if not isinstance(data, dict):
+            raise ValueError("Некорректный ответ GitHub API.")
+        return parse_app_release_payload(data, APP_VERSION)
+    except Exception as exc:
+        return AppReleaseInfo(
+            local_version=APP_VERSION,
+            remote_version="",
+            update_available=False,
+            release_url="",
+            zip_url="",
+            error=f"Ошибка проверки обновлений ZapretManager: {exc}",
+        )
+
+
+def stage_app_update_zip(zip_path: Path, staging_root: Path) -> tuple[bool, Optional[Path], str]:
+    try:
+        extracted = _extract_zip_checked(zip_path, staging_root)
+    except Exception as exc:
+        return False, None, f"Ошибка распаковки обновления ZapretManager: {exc}"
+
+    candidates: list[Path] = [extracted]
+    candidates.extend(sorted(p for p in extracted.iterdir() if p.is_dir()))
+    for cand in candidates:
+        if (cand / "ZapretManager.exe").is_file() and (cand / "_internal").is_dir():
+            return True, cand, ""
+
+    return False, None, "В архиве обновления не найдены ZapretManager.exe и _internal."
+
+
+def generate_self_update_script(
+    payload_dir: Path,
+    app_dir: Path,
+    current_pid: int,
+    staging_root: Path,
+) -> str:
+    payload = str(payload_dir)
+    target = str(app_dir)
+    stage = str(staging_root)
+    return (
+        "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
+        "setlocal enableextensions\r\n"
+        f"set \"PID={int(current_pid)}\"\r\n"
+        f"set \"PAYLOAD={payload}\"\r\n"
+        f"set \"APPDIR={target}\"\r\n"
+        f"set \"STAGE={stage}\"\r\n"
+        "for /L %%i in (1,1,40) do (\r\n"
+        "  tasklist /FI \"PID eq %PID%\" 2>nul | find \"%PID%\" >nul\r\n"
+        "  if errorlevel 1 goto apply_update\r\n"
+        "  ping -n 1 -w 500 127.0.0.1 >nul\r\n"
+        ")\r\n"
+        ":apply_update\r\n"
+        "if exist \"%APPDIR%\\_internal\" rmdir /s /q \"%APPDIR%\\_internal\"\r\n"
+        "xcopy \"%PAYLOAD%\\_internal\" \"%APPDIR%\\_internal\" /E /I /Y /Q >nul\r\n"
+        "copy /Y \"%PAYLOAD%\\ZapretManager.exe\" \"%APPDIR%\\ZapretManager.exe\" >nul\r\n"
+        "if exist \"%PAYLOAD%\\README.txt\" copy /Y \"%PAYLOAD%\\README.txt\" \"%APPDIR%\\README.txt\" >nul\r\n"
+        "start \"\" \"%APPDIR%\\ZapretManager.exe\"\r\n"
+        "if exist \"%STAGE%\" rmdir /s /q \"%STAGE%\"\r\n"
+        "del /f /q \"%~f0\"\r\n"
+    )
+
+
+def download_and_launch_app_update(rel: AppReleaseInfo) -> tuple[bool, bool, str]:
+    if not getattr(sys, "frozen", False):
+        return (
+            False,
+            False,
+            "Программа запущена из исходников Python. Для обновления выполните git pull или скачайте новый ZIP со страницы релиза.",
+        )
+    if not rel.zip_url:
+        return False, False, "В релизе на GitHub не найден ZIP-архив для скачивания."
+
+    pid = os.getpid()
+    ver_tag = re.sub(r"[^0-9A-Za-z._-]", "_", rel.remote_version or "latest")
+    staging_root = Path(tempfile.gettempdir()) / f"ZapretManager_update_{ver_tag}_{pid}"
+    if staging_root.exists():
+        shutil.rmtree(staging_root, ignore_errors=True)
+    staging_root.mkdir(parents=True, exist_ok=True)
+    zip_path = staging_root / "release.zip"
+
+    try:
+        payload = _http_get_bytes(rel.zip_url, timeout=120)
+        zip_path.write_bytes(payload)
+    except Exception as exc:
+        shutil.rmtree(staging_root, ignore_errors=True)
+        return False, False, f"Не удалось скачать обновление ZapretManager: {exc}"
+
+    ok, payload_dir, err = stage_app_update_zip(zip_path, staging_root)
+    if not ok or payload_dir is None:
+        shutil.rmtree(staging_root, ignore_errors=True)
+        return False, False, err or "Некорректный архив обновления ZapretManager."
+
+    app_dir = get_app_dir()
+    script_path = Path(tempfile.gettempdir()) / f"zm_apply_update_{pid}.cmd"
+    script_body = generate_self_update_script(payload_dir, app_dir, pid, staging_root)
+    script_path.write_text(script_body, encoding="utf-8")
+
+    try:
+        subprocess.Popen(
+            ["cmd.exe", "/c", str(script_path)],
+            cwd=str(Path(tempfile.gettempdir())),
+            creationflags=CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+            close_fds=True,
+        )
+    except Exception as exc:
+        return False, False, f"Не удалось запустить скрипт обновления: {exc}"
+
+    return (
+        True,
+        True,
+        f"Обновление ZapretManager v{rel.remote_version} скачано. Программа сейчас перезапустится...",
+    )

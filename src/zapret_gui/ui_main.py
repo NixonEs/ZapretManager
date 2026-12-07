@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QScrollArea,
+    QSizePolicy,
     QStackedWidget,
     QSystemTrayIcon,
     QTableWidget,
@@ -58,12 +59,17 @@ from .help_content import HELP_SECTIONS, TOOLTIPS
 from .theme import DARK_QSS, ZapretStyle, create_app_icon, create_nav_icon
 from .widgets import (
     Card,
+    CollapsibleLogDrawer,
     CollapsibleSection,
     InfoButton,
     MetricTile,
+    ModeChip,
+    OptionTileGroup,
+    PowerOrbButton,
     StatusPill,
     TableWithEmptyState,
     ToastBanner,
+    ToggleSwitch,
     WorkerThread,
 )
 
@@ -348,6 +354,7 @@ class MainWindow(QMainWindow):
         self._settings_dirty = False
         self._loading_lists = False
         self._pending_hosts_remote = ""
+        self._pending_app_release: bk.AppReleaseInfo | None = None
         self._pending_release: bk.ReleaseInfo | None = None
         self._pending_tg_release: tg.TgReleaseInfo | None = None
         self._last_diag_items: list[bk.DiagnosticItem] = []
@@ -373,10 +380,12 @@ class MainWindow(QMainWindow):
         self._timer.timeout.connect(self.refresh_status_only)
         self._timer.start()
 
+        if self.cfg.auto_check_updates:
+            QTimer.singleShot(1400, self._auto_check_app_updates_silent)
         if not bk.validate_zapret_dir(self.cfg.zapret_dir):
             QTimer.singleShot(350, self._prompt_missing_zapret_dir)
         elif self.cfg.auto_check_updates:
-            QTimer.singleShot(2000, self._auto_check_updates_silent)
+            QTimer.singleShot(2200, self._auto_check_updates_silent)
         if self.cfg.auto_check_updates and self.cfg.tg_proxy_exe and Path(self.cfg.tg_proxy_exe).is_file():
             QTimer.singleShot(3200, self._auto_check_tg_updates_silent)
 
@@ -408,8 +417,8 @@ class MainWindow(QMainWindow):
         brand_row = QHBoxLayout()
         brand_row.setSpacing(10)
         logo_lbl = QLabel()
-        logo_lbl.setPixmap(create_app_icon(True).pixmap(28, 28))
-        logo_lbl.setFixedSize(28, 28)
+        logo_lbl.setPixmap(create_app_icon(True).pixmap(30, 30))
+        logo_lbl.setFixedSize(30, 30)
         brand_row.addWidget(logo_lbl)
 
         brand_txt = QVBoxLayout()
@@ -444,8 +453,8 @@ class MainWindow(QMainWindow):
         self._refresh_nav_icons()
         sb_lay.addStretch()
 
-        # Tray option checkbox
-        self.chk_tray = QCheckBox("Сворачивать в трей")
+        # Tray option toggle
+        self.chk_tray = ToggleSwitch("Сворачивать в трей")
         self.chk_tray.setChecked(self.cfg.minimize_to_tray)
         self.chk_tray.toggled.connect(self._on_tray_toggle)
         sb_lay.addWidget(self.chk_tray)
@@ -540,10 +549,10 @@ class MainWindow(QMainWindow):
     def _refresh_nav_icons(self) -> None:
         cur = self.stack.currentIndex() if hasattr(self, "stack") else 0
         for idx, (icon_name, _title) in enumerate(self.NAV_SPECS):
-            color = "#FFFFFF" if idx == cur else "#8F9CB5"
-            has_badge = (idx == 0 and self._pending_release is not None) or (
-                idx == 2 and self._pending_tg_release is not None
-            )
+            color = "#FFFFFF" if idx == cur else "#8B97A8"
+            has_badge = (
+                idx == 0 and (self._pending_release is not None or self._pending_app_release is not None)
+            ) or (idx == 2 and self._pending_tg_release is not None)
             self.nav_buttons[idx].setIcon(create_nav_icon(icon_name, color, 18, badge=has_badge))
 
     def _switch_page(self, index: int) -> None:
@@ -617,18 +626,62 @@ class MainWindow(QMainWindow):
             self.edit_help_search.setFocus()
             self.edit_help_search.selectAll()
 
-    # ------------------------------------------------------------------ Page 1: Home
+    # ------------------------------------------------------------------ Page 1: Home (Obsidian Bento Dashboard)
     def _build_page_home(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(24, 22, 24, 22)
-        lay.setSpacing(16)
+        lay.setContentsMargins(24, 20, 24, 20)
+        lay.setSpacing(14)
 
-        hdr = QLabel("Управление Zapret 2.0")
+        # Header + top quick actions
+        top_hdr = QHBoxLayout()
+        hdr = QLabel("Панель управления")
         hdr.setObjectName("PageTitle")
-        lay.addWidget(hdr)
+        top_hdr.addWidget(hdr)
+        top_hdr.addStretch()
 
-        # Auto-update available banner (hidden by default)
+        btn_quick_test = QPushButton("Быстрый тест")
+        btn_quick_test.setObjectName("AccentBtn")
+        btn_quick_test.setIcon(create_nav_icon("diag", "#67E8F9", 16))
+        btn_quick_test.setIconSize(QSize(16, 16))
+        btn_quick_test.setToolTip(self._tooltip_html("tests"))
+        btn_quick_test.clicked.connect(self._on_quick_test_from_home)
+
+        btn_refresh = QPushButton("Обновить")
+        btn_refresh.setIcon(create_nav_icon("refresh", "#DCE4EE", 16))
+        btn_refresh.setIconSize(QSize(16, 16))
+        btn_refresh.setToolTip("Обновить статус служб и параметров (F5)")
+        btn_refresh.clicked.connect(self.refresh_all)
+
+        top_hdr.addWidget(btn_quick_test)
+        top_hdr.addWidget(btn_refresh)
+        lay.addLayout(top_hdr)
+
+        # App Self-Update Banner (hidden by default)
+        self.banner_app_update = QFrame()
+        self.banner_app_update.setObjectName("BannerAppUpdate")
+        au_lay = QHBoxLayout(self.banner_app_update)
+        au_lay.setContentsMargins(14, 10, 14, 10)
+        au_lay.setSpacing(8)
+        self.lbl_app_banner_update = QLabel("Доступно обновление ZapretManager")
+        self.lbl_app_banner_update.setWordWrap(True)
+        self.lbl_app_banner_update.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.btn_app_banner_update_now = QPushButton("Обновить")
+        self.btn_app_banner_update_now.setToolTip("Обновить и перезапустить ZapretManager")
+        self.btn_app_banner_update_now.setObjectName("PrimaryBtn")
+        self.btn_app_banner_update_now.clicked.connect(self._on_apply_app_update)
+        btn_app_banner_release = QPushButton("Что нового")
+        btn_app_banner_release.clicked.connect(self._on_open_app_release_page)
+        btn_app_banner_hide = QPushButton("Скрыть")
+        btn_app_banner_hide.clicked.connect(self.banner_app_update.hide)
+        au_lay.addWidget(self.lbl_app_banner_update, 1)
+        au_lay.addWidget(self.btn_app_banner_update_now)
+        au_lay.addWidget(btn_app_banner_release)
+        au_lay.addWidget(btn_app_banner_hide)
+        self.banner_app_update.hide()
+        lay.addWidget(self.banner_app_update)
+
+        # Zapret core auto-update banner (hidden by default)
         self.banner_update = QFrame()
         self.banner_update.setObjectName("BannerInfo")
         u_lay = QHBoxLayout(self.banner_update)
@@ -636,6 +689,7 @@ class MainWindow(QMainWindow):
         u_lay.setSpacing(8)
         self.lbl_banner_update = QLabel("Доступно обновление Zapret")
         self.lbl_banner_update.setWordWrap(True)
+        self.lbl_banner_update.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.btn_banner_update_now = QPushButton("Обновить сейчас")
         self.btn_banner_update_now.setObjectName("PrimaryBtn")
         self.btn_banner_update_now.clicked.connect(self._on_apply_zapret_update)
@@ -650,45 +704,55 @@ class MainWindow(QMainWindow):
         self.banner_update.hide()
         lay.addWidget(self.banner_update)
 
-        # Status Hero Card
-        status_card = Card()
+        # Hero Protection Card
+        self.hero_card = QFrame()
+        self.hero_card.setObjectName("HeroCard")
+        hero_lay = QHBoxLayout(self.hero_card)
+        hero_lay.setContentsMargins(20, 18, 20, 18)
+        hero_lay.setSpacing(18)
+
+        self.btn_power_orb = PowerOrbButton()
+        self.btn_power_orb.setToolTip("Нажмите, чтобы поставить на паузу (VPN), возобновить или установить службу")
+        self.btn_power_orb.clicked.connect(self._on_hero_orb_clicked)
+        hero_lay.addWidget(self.btn_power_orb, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        hero_mid = QVBoxLayout()
+        hero_mid.setSpacing(7)
+
+        hero_title_row = QHBoxLayout()
+        hero_title_row.setSpacing(10)
+        self.lbl_hero_title = QLabel("Проверка состояния...")
+        self.lbl_hero_title.setObjectName("HeroTitle")
         self.pill_home_state = StatusPill("Проверка...", "muted")
-        status_card.add_header(
-            "Текущее состояние обхода",
-            "Контроль системной службы zapret, драйвера WinDivert и процесса winws2.exe.",
-            "service_status",
-            self.pill_home_state,
-        )
+        hero_title_row.addWidget(self.lbl_hero_title)
+        hero_title_row.addWidget(self.pill_home_state)
+        hero_title_row.addWidget(InfoButton("service_status"))
+        hero_title_row.addStretch()
+        hero_mid.addLayout(hero_title_row)
 
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(22)
-        grid.setVerticalSpacing(8)
-        self.lbl_strategy = QLabel("—")
-        self.lbl_strategy.setStyleSheet("font-weight: 600; color: #FFFFFF;")
-        self.lbl_winws = QLabel("—")
-        self.lbl_windivert = QLabel("—")
-        self.lbl_summary_opts = QLabel("—")
-        self.lbl_folder = QLabel(self.cfg.zapret_dir)
-        self.lbl_folder.setObjectName("MutedText")
-        self.lbl_folder.setWordWrap(True)
+        self.lbl_strategy = QLabel("Стратегия: —")
+        self.lbl_strategy.setStyleSheet("font-size: 13px; font-weight: 600; color: #67E8F9;")
+        hero_mid.addWidget(self.lbl_strategy)
 
-        grid.addWidget(QLabel("Активная стратегия:"), 0, 0)
-        grid.addWidget(self.lbl_strategy, 0, 1)
-        grid.addWidget(QLabel("Процесс winws2.exe:"), 1, 0)
-        grid.addWidget(self.lbl_winws, 1, 1)
-        grid.addWidget(QLabel("Драйвер WinDivert:"), 2, 0)
-        grid.addWidget(self.lbl_windivert, 2, 1)
-        grid.addWidget(QLabel("Режимы 2.0:"), 3, 0)
-        grid.addWidget(self.lbl_summary_opts, 3, 1)
-        grid.addWidget(QLabel("Папка Zapret:"), 4, 0)
-        grid.addWidget(self.lbl_folder, 4, 1)
-        grid.setColumnStretch(1, 1)
-        status_card.root.addLayout(grid)
+        self.lbl_hero_sub = QLabel("Контроль системной службы zapret и драйвера WinDivert.")
+        self.lbl_hero_sub.setObjectName("MutedText")
+        self.lbl_hero_sub.setWordWrap(True)
+        hero_mid.addWidget(self.lbl_hero_sub)
 
-        # Quick action buttons (tooltips replace cluttered inline '?' buttons)
-        act_row = QHBoxLayout()
-        act_row.setSpacing(8)
+        chips_row = QHBoxLayout()
+        chips_row.setSpacing(6)
+        self.chip_winws = ModeChip("winws2: —")
+        self.chip_windivert = ModeChip("WinDivert: —")
+        self.chip_ytws = ModeChip("YouTube WS: —")
+        self.chip_ipset = ModeChip("IPSet: —")
+        self.chip_gf = ModeChip("GameFilter: —")
+        for ch in (self.chip_winws, self.chip_windivert, self.chip_ytws, self.chip_ipset, self.chip_gf):
+            chips_row.addWidget(ch)
+        chips_row.addStretch()
+        hero_mid.addLayout(chips_row)
 
+        hero_actions = QHBoxLayout()
+        hero_actions.setSpacing(8)
         self.btn_pause_resume = QPushButton("Пауза (VPN)")
         self.btn_pause_resume.setObjectName("WarnBtn")
         self.btn_pause_resume.setToolTip(self._tooltip_html("pause_service"))
@@ -704,61 +768,117 @@ class MainWindow(QMainWindow):
         self.btn_remove.setToolTip(self._tooltip_html("remove_service"))
         self.btn_remove.clicked.connect(self._on_remove_service)
 
-        btn_refresh = QPushButton("Обновить статус")
-        btn_refresh.setToolTip("Обновить статус служб и параметров (F5)")
-        btn_refresh.clicked.connect(self.refresh_all)
+        hero_actions.addWidget(self.btn_pause_resume)
+        hero_actions.addWidget(self.btn_restart)
+        hero_actions.addWidget(self.btn_remove)
+        hero_actions.addStretch()
+        hero_mid.addLayout(hero_actions)
+        hero_lay.addLayout(hero_mid, 1)
+        lay.addWidget(self.hero_card)
 
-        btn_quick_test = QPushButton("Быстрый тест")
-        btn_quick_test.setToolTip(self._tooltip_html("tests"))
-        btn_quick_test.clicked.connect(self._on_quick_test_from_home)
+        # 2-Column Bento Grid
+        bento_row = QHBoxLayout()
+        bento_row.setSpacing(14)
 
-        act_row.addWidget(self.btn_pause_resume)
-        act_row.addWidget(self.btn_restart)
-        act_row.addWidget(self.btn_remove)
-        act_row.addStretch()
-        act_row.addWidget(btn_quick_test)
-        act_row.addWidget(btn_refresh)
-        status_card.root.addLayout(act_row)
-        lay.addWidget(status_card)
-
-        # Strategy Selector Card
+        # Left Bento Card: Strategy Selector
         strat_card = Card()
         strat_card.add_header(
-            "Стратегия обхода (.bat)",
-            "Выберите стратегию и нажмите «Установить / Переустановить службу». Либо запустите автоподбор.",
+            "Стратегия обхода",
+            "Выберите профиль .bat и примените к службе — или подберите лучший автоматически.",
             "strategy",
         )
-
-        s_row = QHBoxLayout()
-        s_row.setSpacing(8)
         self.combo_strategy = QComboBox()
-        self.combo_strategy.setMinimumWidth(260)
-        self.btn_install = QPushButton("Установить / Переустановить службу")
+        self.combo_strategy.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_strategy.setMinimumContentsLength(16)
+        strat_card.root.addWidget(self.combo_strategy)
+
+        s_btns = QHBoxLayout()
+        s_btns.setSpacing(8)
+        self.btn_install = QPushButton("Применить службу")
         self.btn_install.setObjectName("PrimaryBtn")
         self.btn_install.clicked.connect(self._on_install_service)
-        self.btn_auto_strategy = QPushButton("Подобрать стратегию")
+        self.btn_auto_strategy = QPushButton("Автоподбор")
+        self.btn_auto_strategy.setObjectName("AccentBtn")
+        self.btn_auto_strategy.setIcon(create_nav_icon("bolt", "#67E8F9", 15))
+        self.btn_auto_strategy.setIconSize(QSize(15, 15))
         self.btn_auto_strategy.setToolTip(self._tooltip_html("auto_strategy"))
         self.btn_auto_strategy.clicked.connect(self._on_auto_strategy)
-        s_row.addWidget(self.combo_strategy, 1)
-        s_row.addWidget(self.btn_install)
-        s_row.addWidget(self.btn_auto_strategy)
-        strat_card.root.addLayout(s_row)
-        lay.addWidget(strat_card)
+        s_btns.addWidget(self.btn_install, 1)
+        s_btns.addWidget(self.btn_auto_strategy)
+        strat_card.root.addLayout(s_btns)
 
-        # Log Card
-        log_card = Card()
-        btn_clr_log = QPushButton("Очистить журнал")
-        btn_clr_log.clicked.connect(lambda: self.log_box.clear())
-        log_card.add_header("Журнал операций", "Все действия выполняются без чёрных консольных окон.", None, btn_clr_log)
-        self.log_box = QTextEdit()
-        self.log_box.setObjectName("MonoLog")
-        self.log_box.setReadOnly(True)
-        self.log_box.setMinimumHeight(140)
-        self.log_box.setPlaceholderText(
-            "Журнал пуст — здесь будут отображаться шаги установки, перезапуска, диагностики и обновлений."
+        self.lbl_folder = QLabel(self.cfg.zapret_dir)
+        self.lbl_folder.setObjectName("MutedText")
+        self.lbl_folder.setWordWrap(True)
+        self.lbl_folder.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        strat_card.root.addWidget(self.lbl_folder)
+        strat_card.root.addStretch()
+
+        # Right Bento Card: TG WS Proxy quick control
+        tg_home_card = Card()
+        tg_hdr_right = QWidget()
+        thr_lay = QHBoxLayout(tg_hdr_right)
+        thr_lay.setContentsMargins(0, 0, 0, 0)
+        thr_lay.setSpacing(8)
+        self.pill_home_tg = StatusPill("...", "muted")
+        self.sw_home_tg = ToggleSwitch("")
+        self.sw_home_tg.setToolTip("Быстро запустить или остановить TG WS Proxy")
+        self.sw_home_tg.toggled.connect(self._on_home_tg_toggle)
+        thr_lay.addWidget(self.pill_home_tg)
+        thr_lay.addWidget(self.sw_home_tg)
+        tg_home_card.add_header(
+            "TG WS Proxy",
+            "Локальный MTProto-прокси Telegram.",
+            "tg_proxy_status",
+            tg_hdr_right,
         )
-        log_card.root.addWidget(self.log_box)
-        lay.addWidget(log_card, 1)
+
+        tg_mini = QGridLayout()
+        tg_mini.setHorizontalSpacing(14)
+        tg_mini.setVerticalSpacing(6)
+        self.home_tg_addr = QLabel("—")
+        self.home_tg_addr.setStyleSheet("font-weight: 600; color: #F3F6FA;")
+        self.home_tg_active = QLabel("—")
+        self.home_tg_active.setStyleSheet("font-weight: 600; color: #6EE7B7;")
+        self.home_tg_traffic = QLabel("—")
+        self.home_tg_routes = QLabel("—")
+        tg_mini.addWidget(QLabel("Адрес:"), 0, 0)
+        tg_mini.addWidget(self.home_tg_addr, 0, 1)
+        tg_mini.addWidget(QLabel("Активно:"), 0, 2)
+        tg_mini.addWidget(self.home_tg_active, 0, 3)
+        tg_mini.addWidget(QLabel("Трафик:"), 1, 0)
+        tg_mini.addWidget(self.home_tg_traffic, 1, 1)
+        tg_mini.addWidget(QLabel("WS / CF:"), 1, 2)
+        tg_mini.addWidget(self.home_tg_routes, 1, 3)
+        tg_mini.setColumnStretch(1, 1)
+        tg_mini.setColumnStretch(3, 1)
+        tg_home_card.root.addLayout(tg_mini)
+
+        tg_home_btns = QHBoxLayout()
+        tg_home_btns.setSpacing(8)
+        btn_home_tg_open = QPushButton("Открыть в Telegram")
+        btn_home_tg_open.setObjectName("AccentBtn")
+        btn_home_tg_open.setIcon(create_nav_icon("tg", "#67E8F9", 15))
+        btn_home_tg_open.setIconSize(QSize(15, 15))
+        btn_home_tg_open.clicked.connect(self._on_tg_open_link)
+        btn_home_tg_cfg = QPushButton("Настроить")
+        btn_home_tg_cfg.setIcon(create_nav_icon("arrow_right", "#DCE4EE", 15))
+        btn_home_tg_cfg.setIconSize(QSize(15, 15))
+        btn_home_tg_cfg.clicked.connect(lambda: self._switch_page(2))
+        tg_home_btns.addWidget(btn_home_tg_open, 1)
+        tg_home_btns.addWidget(btn_home_tg_cfg)
+        tg_home_card.root.addLayout(tg_home_btns)
+        tg_home_card.root.addStretch()
+
+        bento_row.addWidget(strat_card, 1)
+        bento_row.addWidget(tg_home_card, 1)
+        lay.addLayout(bento_row)
+
+        # Compact Collapsible Log Drawer
+        self.log_drawer = CollapsibleLogDrawer()
+        self.log_box = self.log_drawer.log_box
+        lay.addWidget(self.log_drawer)
+        lay.addStretch(1)
 
         return self._wrap_scroll(page)
 
@@ -800,28 +920,23 @@ class MainWindow(QMainWindow):
             "youtube_ws",
             self.pill_ytws,
         )
-        yt_grid = QGridLayout()
-        yt_grid.setHorizontalSpacing(18)
-        yt_grid.setVerticalSpacing(8)
-        self.yt_group = QButtonGroup(self)
-        yt_modes = [
-            ("ws-disorder", "ws-disorder (рекомендуется)"),
-            ("ws-disorder2", "ws-disorder2 (альтернатива)"),
-            ("ws-fake", "ws-fake (с фейком)"),
-            ("disabled", "Отключено (disabled)"),
-        ]
-        self.yt_radios: dict[str, QRadioButton] = {}
-        for idx, (mode, label) in enumerate(yt_modes):
-            rb = QRadioButton(label)
-            self.yt_group.addButton(rb)
-            self.yt_radios[mode] = rb
-            yt_grid.addWidget(rb, idx // 2, idx % 2)
+        self.yt_tiles = OptionTileGroup(
+            [
+                ("ws-disorder", "ws-disorder", "Рекомендуется: плавная фрагментация (multidisorder)"),
+                ("ws-disorder2", "ws-disorder2", "Альтернативное разбиение ClientHello"),
+                ("ws-fake", "ws-fake", "Комбинация wssize с фейковым пакетом"),
+                ("disabled", "Отключено", "Не применять YouTube WS скрипты"),
+            ],
+            columns=2,
+        )
+        yt_card.root.addWidget(self.yt_tiles)
+        yt_btn_row = QHBoxLayout()
+        yt_btn_row.addStretch()
         btn_save_yt = QPushButton("Применить YouTube WS")
         btn_save_yt.setObjectName("PrimaryBtn")
         btn_save_yt.clicked.connect(self._on_save_youtube_ws)
-        yt_grid.addWidget(btn_save_yt, 0, 2, 2, 1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        yt_grid.setColumnStretch(2, 1)
-        yt_card.root.addLayout(yt_grid)
+        yt_btn_row.addWidget(btn_save_yt)
+        yt_card.root.addLayout(yt_btn_row)
         lay.addWidget(yt_card)
 
         # 2. IPSet Filter
@@ -829,28 +944,26 @@ class MainWindow(QMainWindow):
         self.pill_ipset = StatusPill("...", "info")
         ip_card.add_header(
             "IPSet Filter (фильтрация по списку IP)",
-            "none — только по доменам (рекомендуется); loaded — по списку ~33k подсетей; any — все внешние IP.",
+            "Определяет, как winws2.exe применяет правила обхода к IP-адресам.",
             "ipset_filter",
             self.pill_ipset,
         )
-        ip_row = QHBoxLayout()
-        self.ip_group = QButtonGroup(self)
-        self.ip_radios: dict[str, QRadioButton] = {}
-        for mode, label in [
-            ("none", "none (только домены)"),
-            ("loaded", "loaded (список ipset)"),
-            ("any", "any (все IP)"),
-        ]:
-            rb = QRadioButton(label)
-            self.ip_group.addButton(rb)
-            self.ip_radios[mode] = rb
-            ip_row.addWidget(rb)
+        self.ip_tiles = OptionTileGroup(
+            [
+                ("none", "none (только домены)", "Рекомендуется: обход по доменам"),
+                ("loaded", "loaded (список ipset)", "~33 тыс. подсетей ipset-all.txt"),
+                ("any", "any (все внешние IP)", "Весь трафик (возможны срабатывания)"),
+            ],
+            columns=3,
+        )
+        ip_card.root.addWidget(self.ip_tiles)
+        ip_btn_row = QHBoxLayout()
+        ip_btn_row.addStretch()
         btn_save_ip = QPushButton("Переключить IPSet")
         btn_save_ip.setObjectName("PrimaryBtn")
         btn_save_ip.clicked.connect(self._on_save_ipset)
-        ip_row.addStretch()
-        ip_row.addWidget(btn_save_ip)
-        ip_card.root.addLayout(ip_row)
+        ip_btn_row.addWidget(btn_save_ip)
+        ip_card.root.addLayout(ip_btn_row)
         lay.addWidget(ip_card)
 
         # 3. Game Filter
@@ -862,22 +975,17 @@ class MainWindow(QMainWindow):
             "game_filter",
             self.pill_gf,
         )
-        gf_mode_row = QHBoxLayout()
-        self.gf_group = QButtonGroup(self)
-        self.gf_radios: dict[str, QRadioButton] = {}
-        for mode, label in [
-            ("disabled", "Выключен"),
-            ("all", "TCP и UDP"),
-            ("tcp", "Только TCP"),
-            ("udp", "Только UDP"),
-        ]:
-            rb = QRadioButton(label)
-            rb.toggled.connect(self._update_game_filter_inputs_state)
-            self.gf_group.addButton(rb)
-            self.gf_radios[mode] = rb
-            gf_mode_row.addWidget(rb)
-        gf_mode_row.addStretch()
-        gf_card.root.addLayout(gf_mode_row)
+        self.gf_tiles = OptionTileGroup(
+            [
+                ("disabled", "Выключен", "Только стандартные веб-порты и Discord"),
+                ("all", "TCP и UDP", "Полный игровой трафик (игры + голос)"),
+                ("tcp", "Только TCP", "Расширенные TCP-порты"),
+                ("udp", "Только UDP", "Голосовой чат и UDP-сессии"),
+            ],
+            columns=2,
+        )
+        self.gf_tiles.changed.connect(lambda _k: self._update_game_filter_inputs_state())
+        gf_card.root.addWidget(self.gf_tiles)
 
         gf_ports_row = QHBoxLayout()
         gf_ports_row.addWidget(QLabel("Порты TCP:"))
@@ -926,11 +1034,11 @@ class MainWindow(QMainWindow):
         upd_card = Card()
         upd_card.add_header(
             "Автопроверка обновлений",
-            "При запуске ZapretManager проверяет новые релизы Flowseal на GitHub и управляет флагом utils\\check_updates.enabled.",
+            "При запуске ZapretManager проверяет новые релизы самой программы, Zapret и TG WS Proxy на GitHub.",
             "auto_updates",
         )
-        self.chk_auto_updates = QCheckBox(
-            "Автоматически проверять обновления Zapret на GitHub при запуске программы"
+        self.chk_auto_updates = ToggleSwitch(
+            "Автоматически проверять обновления (ZapretManager, Zapret и TG Proxy) при запуске"
         )
         self.chk_auto_updates.clicked.connect(self._on_toggle_auto_updates)
         upd_card.root.addWidget(self.chk_auto_updates)
@@ -1098,8 +1206,8 @@ class MainWindow(QMainWindow):
 
         main_chk_row = QHBoxLayout()
         main_chk_row.setSpacing(18)
-        self.chk_tg_autostart = QCheckBox("Автозапуск TG Proxy с Windows")
-        self.chk_tg_cfproxy = QCheckBox("Cloudflare Proxy fallback (cfproxy)")
+        self.chk_tg_autostart = ToggleSwitch("Автозапуск TG Proxy с Windows")
+        self.chk_tg_cfproxy = ToggleSwitch("Cloudflare Proxy fallback (cfproxy)")
         self.chk_tg_cfproxy.setToolTip(self._tooltip_html("tg_proxy_cf"))
         main_chk_row.addWidget(self.chk_tg_autostart)
         main_chk_row.addWidget(self.chk_tg_cfproxy)
@@ -1128,10 +1236,10 @@ class MainWindow(QMainWindow):
 
         adv_chk = QHBoxLayout()
         adv_chk.setSpacing(18)
-        self.chk_tg_h2 = QCheckBox("HTTP/2 транспорт медиа (h2)")
+        self.chk_tg_h2 = ToggleSwitch("HTTP/2 транспорт медиа (h2)")
         self.chk_tg_h2.setToolTip(self._tooltip_html("tg_proxy_cf"))
-        self.chk_tg_verbose = QCheckBox("Подробные логи (verbose)")
-        self.chk_tg_updates = QCheckBox("Проверять обновления в оригинальном трее")
+        self.chk_tg_verbose = ToggleSwitch("Подробные логи (verbose)")
+        self.chk_tg_updates = ToggleSwitch("Проверять обновления в оригинальном трее")
         adv_chk.addWidget(self.chk_tg_h2)
         adv_chk.addWidget(self.chk_tg_verbose)
         adv_chk.addWidget(self.chk_tg_updates)
@@ -1161,10 +1269,10 @@ class MainWindow(QMainWindow):
         cf_grid = QGridLayout()
         cf_grid.setHorizontalSpacing(10)
         cf_grid.setVerticalSpacing(6)
-        self.chk_tg_cf_user = QCheckBox("Свои домены CF Proxy:")
+        self.chk_tg_cf_user = ToggleSwitch("Свои домены CF Proxy:")
         self.edit_tg_cf_user = QLineEdit()
         self.edit_tg_cf_user.setPlaceholderText("через запятую, если настроены свои домены")
-        self.chk_tg_cf_worker = QCheckBox("Cloudflare Worker:")
+        self.chk_tg_cf_worker = ToggleSwitch("Cloudflare Worker:")
         self.edit_tg_cf_worker = QLineEdit()
         self.edit_tg_cf_worker.setPlaceholderText("домен вашего Worker через запятую")
         cf_grid.addWidget(self.chk_tg_cf_user, 0, 0)
@@ -1432,17 +1540,35 @@ class MainWindow(QMainWindow):
         # Updates & Hosts Card
         upd_card = Card()
         upd_card.add_header(
-            "Обновления списков и Hosts",
-            "Загрузка актуального ipset-all.txt, проверка версии Zapret на GitHub и сверка файла hosts.",
+            "Обновления программы, списков и Hosts",
+            "Проверка новых релизов ZapretManager и Zapret на GitHub, загрузка ipset-all.txt и сверка файла hosts.",
             "updates_hosts",
         )
-        u_row = QHBoxLayout()
-        self.btn_chk_ver = QPushButton("Проверить версию на GitHub")
+        u_row1 = QHBoxLayout()
+        self.btn_chk_app_ver = QPushButton("Проверить ZapretManager")
+        self.btn_chk_app_ver.setIcon(create_nav_icon("download", "#DCE4EE", 15))
+        self.btn_chk_app_ver.setIconSize(QSize(15, 15))
+        self.btn_chk_app_ver.clicked.connect(self._on_check_app_github)
+        self.btn_update_app = QPushButton("Обновить ZapretManager")
+        self.btn_update_app.setObjectName("PrimaryBtn")
+        self.btn_update_app.hide()
+        self.btn_update_app.clicked.connect(self._on_apply_app_update)
+
+        self.btn_chk_ver = QPushButton("Проверить Zapret 2.0")
         self.btn_chk_ver.clicked.connect(self._on_check_github)
         self.btn_update_zapret = QPushButton("Обновить Zapret с GitHub")
         self.btn_update_zapret.setObjectName("PrimaryBtn")
         self.btn_update_zapret.hide()
         self.btn_update_zapret.clicked.connect(self._on_apply_zapret_update)
+
+        u_row1.addWidget(self.btn_chk_app_ver)
+        u_row1.addWidget(self.btn_update_app)
+        u_row1.addWidget(self.btn_chk_ver)
+        u_row1.addWidget(self.btn_update_zapret)
+        u_row1.addStretch()
+        upd_card.root.addLayout(u_row1)
+
+        u_row2 = QHBoxLayout()
         self.btn_upd_ip = QPushButton("Обновить список IPSet")
         self.btn_upd_ip.clicked.connect(self._on_update_ipset)
         self.btn_chk_hosts = QPushButton("Проверить Hosts")
@@ -1452,13 +1578,12 @@ class MainWindow(QMainWindow):
         self.btn_apply_hosts.hide()
         self.btn_apply_hosts.clicked.connect(self._on_apply_hosts)
 
-        u_row.addWidget(self.btn_chk_ver)
-        u_row.addWidget(self.btn_update_zapret)
-        u_row.addWidget(self.btn_upd_ip)
-        u_row.addWidget(self.btn_chk_hosts)
-        u_row.addWidget(self.btn_apply_hosts)
-        u_row.addStretch()
-        upd_card.root.addLayout(u_row)
+        u_row2.addWidget(self.btn_upd_ip)
+        u_row2.addWidget(self.btn_chk_hosts)
+        u_row2.addWidget(self.btn_apply_hosts)
+        u_row2.addStretch()
+        upd_card.root.addLayout(u_row2)
+
         self.lbl_upd_result = QLabel("Нажмите любую кнопку для проверки.")
         self.lbl_upd_result.setObjectName("MutedText")
         self.lbl_upd_result.setWordWrap(True)
@@ -1588,7 +1713,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ Helpers
     def log(self, text: str) -> None:
         ts = datetime.datetime.now().strftime("%H:%M:%S")
-        self.log_box.append(f"[{ts}] {text}")
+        self.log_drawer.append_entry(f"[{ts}] {text}")
 
     def _run_async(
         self,
@@ -1644,7 +1769,7 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _update_game_filter_inputs_state(self) -> None:
-        mode = next((m for m, rb in self.gf_radios.items() if rb.isChecked()), "disabled")
+        mode = self.gf_tiles.value()
         self.edit_gf_tcp.setEnabled(mode in ("all", "tcp"))
         self.edit_gf_udp.setEnabled(mode in ("all", "udp"))
 
@@ -1764,43 +1889,88 @@ class MainWindow(QMainWindow):
             except OSError:
                 is_bundled = False
         if st.zapret_dir_valid:
-            self.lbl_folder.setText(f"{zdir}  (встроенный Zapret 2.0.0)" if is_bundled else zdir)
+            suffix = "  (встроенный)" if is_bundled else ""
+            self.lbl_folder.setText(f"Папка: {zdir}{suffix}")
+            self.lbl_folder.setToolTip(zdir)
         else:
             self.lbl_folder.setText(
-                f"{zdir} (не найдена)" if zdir else "Не выбрана — нажмите «Сменить папку Zapret»"
+                f"Папка не найдена: {zdir}" if zdir else "Папка не выбрана — нажмите «Сменить папку Zapret»"
             )
+            self.lbl_folder.setToolTip("")
 
         running = st.zapret_service_state == "RUNNING" and len(st.winws_pids) > 0
         if running:
             self.pill_home_state.set_state("Работает", "ok")
             self.sb_svc_pill.set_state("RUNNING", "ok")
+            self.btn_power_orb.set_visual_state("active")
+            self.lbl_hero_title.setText("Обход активен")
+            self.lbl_hero_sub.setText(
+                "Служба zapret защищает YouTube и Discord в фоне. Нажмите на кнопку слева для паузы перед VPN."
+            )
+            self.hero_card.setStyleSheet(
+                "QFrame#HeroCard { "
+                "background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #0F231E, stop:1 #12161D); "
+                "border: 1px solid #1E4D3B; border-radius: 16px; }"
+            )
             self.btn_pause_resume.setText("Пауза (VPN)")
             self.btn_pause_resume.setObjectName("WarnBtn")
             self.btn_pause_resume.setEnabled(True)
+            self.btn_restart.setEnabled(True)
+            self.btn_remove.setEnabled(True)
             if hasattr(self, "act_tray_pause"):
                 self.act_tray_pause.setText("Пауза Zapret (VPN)")
                 self.act_tray_pause.setEnabled(True)
         elif st.zapret_service_state == "NOT_INSTALLED":
             self.pill_home_state.set_state("Не установлена", "muted")
             self.sb_svc_pill.set_state("НЕ УСТ.", "muted")
+            self.btn_power_orb.set_visual_state("stopped")
+            self.lbl_hero_title.setText("Служба не установлена")
+            self.lbl_hero_sub.setText(
+                "Выберите стратегию ниже или нажмите на кнопку слева, чтобы установить службу zapret."
+            )
+            self.hero_card.setStyleSheet(
+                "QFrame#HeroCard { background-color: #12161D; border: 1px solid #202733; border-radius: 16px; }"
+            )
             self.btn_pause_resume.setText("Пауза (VPN)")
             self.btn_pause_resume.setEnabled(False)
+            self.btn_restart.setEnabled(False)
+            self.btn_remove.setEnabled(False)
             if hasattr(self, "act_tray_pause"):
                 self.act_tray_pause.setText("Пауза Zapret (не уст.)")
                 self.act_tray_pause.setEnabled(False)
         elif st.zapret_service_state == "STOPPED":
             self.pill_home_state.set_state("На паузе", "warn")
             self.sb_svc_pill.set_state("ПАУЗА", "warn")
+            self.btn_power_orb.set_visual_state("paused")
+            self.lbl_hero_title.setText("Обход на паузе (VPN)")
+            self.lbl_hero_sub.setText(
+                "Драйвер временно остановлен без удаления настроек. Нажмите на кнопку слева, чтобы возобновить."
+            )
+            self.hero_card.setStyleSheet(
+                "QFrame#HeroCard { "
+                "background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #261E11, stop:1 #12161D); "
+                "border: 1px solid #594119; border-radius: 16px; }"
+            )
             self.btn_pause_resume.setText("Возобновить")
             self.btn_pause_resume.setObjectName("SuccessBtn")
             self.btn_pause_resume.setEnabled(True)
+            self.btn_restart.setEnabled(True)
+            self.btn_remove.setEnabled(True)
             if hasattr(self, "act_tray_pause"):
                 self.act_tray_pause.setText("Возобновить Zapret")
                 self.act_tray_pause.setEnabled(True)
         else:
             self.pill_home_state.set_state(st.zapret_service_state, "warn")
             self.sb_svc_pill.set_state(st.zapret_service_state, "warn")
+            self.btn_power_orb.set_visual_state("paused")
+            self.lbl_hero_title.setText(f"Состояние: {st.zapret_service_state}")
+            self.lbl_hero_sub.setText("Проверьте вкладку «Диагностика и тесты», если служба зависла.")
+            self.hero_card.setStyleSheet(
+                "QFrame#HeroCard { background-color: #16181D; border: 1px solid #3B321C; border-radius: 16px; }"
+            )
             self.btn_pause_resume.setEnabled(True)
+            self.btn_restart.setEnabled(True)
+            self.btn_remove.setEnabled(True)
         self.btn_pause_resume.style().unpolish(self.btn_pause_resume)
         self.btn_pause_resume.style().polish(self.btn_pause_resume)
 
@@ -1809,18 +1979,33 @@ class MainWindow(QMainWindow):
         if hasattr(self, "tray"):
             self.tray.setIcon(icon)
             self.tray.setToolTip(
-                f"Zapret 2.0 Manager — {'Работает' if running else st.zapret_service_state}"
+                f"Zapret Manager v{APP_VERSION} — {'Работает' if running else st.zapret_service_state}"
             )
 
-        self.lbl_strategy.setText(st.active_strategy or "не задана")
-        pids_str = ", ".join(str(p) for p in st.winws_pids) if st.winws_pids else "не запущен"
-        self.lbl_winws.setText(f"PID: {pids_str}" if st.winws_pids else "не запущен")
+        self.lbl_strategy.setText(f"Стратегия: {st.active_strategy}" if st.active_strategy else "Стратегия: не задана")
+        pids_str = ", ".join(str(p) for p in st.winws_pids) if st.winws_pids else "—"
         self.sb_pid_lbl.setText(f"winws2.exe: {pids_str}")
-        self.lbl_windivert.setText(
-            f"{st.windivert_state} ({'WinDivert64.sys найден' if st.windivert_sys_exists else 'НЕТ .sys файла!'})"
+
+        self.chip_winws.set_chip(
+            f"winws2: {pids_str}" if st.winws_pids else "winws2: выкл",
+            "ok" if st.winws_pids else "neutral",
         )
-        self.lbl_summary_opts.setText(
-            f"YouTube WS: {yt}  |  IPSet: {ip_mode} ({ip_lines} строк)  |  Game Filter: {gf.mode}"
+        wd_ok = st.windivert_state == "RUNNING" and st.windivert_sys_exists
+        self.chip_windivert.set_chip(
+            "WinDivert: OK" if wd_ok else (f"WinDivert: {st.windivert_state}" if st.windivert_sys_exists else "WinDivert: нет .sys!"),
+            "ok" if wd_ok else ("error" if not st.windivert_sys_exists else "neutral"),
+        )
+        self.chip_ytws.set_chip(
+            f"YT WS: {yt}",
+            "cyan" if yt != "disabled" else "neutral",
+        )
+        self.chip_ipset.set_chip(
+            f"IPSet: {ip_mode} ({ip_lines})",
+            "cyan" if ip_mode != "none" else "neutral",
+        )
+        self.chip_gf.set_chip(
+            f"Game: {gf.mode}",
+            "ok" if gf.mode != "disabled" else "neutral",
         )
 
         if st.is_admin:
@@ -1841,13 +2026,23 @@ class MainWindow(QMainWindow):
 
         if tst.running:
             self.pill_tg_state.set_state("Работает", "ok")
+            self.pill_home_tg.set_state("Работает", "ok")
             self.sb_tg_pill.set_state("RUNNING", "ok")
         elif not tst.exe_exists:
             self.pill_tg_state.set_state("Exe не найден", "error")
+            self.pill_home_tg.set_state("Нет exe", "error")
             self.sb_tg_pill.set_state("НЕТ EXE", "error")
         else:
             self.pill_tg_state.set_state("Остановлен", "muted")
+            self.pill_home_tg.set_state("Остановлен", "muted")
             self.sb_tg_pill.set_state("STOPPED", "muted")
+
+        self.sw_home_tg.blockSignals(True)
+        try:
+            self.sw_home_tg.setEnabled(tst.exe_exists or tst.running)
+            self.sw_home_tg.setChecked(tst.running)
+        finally:
+            self.sw_home_tg.blockSignals(False)
 
         self.btn_tg_start.setEnabled(tst.exe_exists and not tst.running)
         self.btn_tg_restart.setEnabled(tst.exe_exists and tst.running)
@@ -1857,18 +2052,25 @@ class MainWindow(QMainWindow):
         pids_txt = ", ".join(str(p) for p in tst.pids) if tst.pids else "—"
         self.lbl_tg_addr.setText(f"{tst.host}:{tst.port} ({port_txt}, PID: {pids_txt})")
         self.lbl_tg_ver.setText(f"v{tst.local_version}" if tst.local_version != "?" else "не определена")
+        self.home_tg_addr.setText(f"{tst.host}:{tst.port}")
 
         stats = tg.parse_stats_fields()
         if stats:
-            self.tile_tg_active.set_value(stats["active"], "#4ADE80" if tst.running else None)
+            self.tile_tg_active.set_value(stats["active"], "#10B981" if tst.running else None)
             self.tile_tg_total.set_value(stats["total"])
-            self.tile_tg_routes.set_value(f"{stats['ws']} / {stats['cf']}")
+            self.tile_tg_routes.set_value(f"{stats['ws']} / {stats['cf']}", "#67E8F9")
             self.tile_tg_traffic.set_value(f"↑{stats['up']} ↓{stats['down']}")
+            self.home_tg_active.setText(stats["active"])
+            self.home_tg_traffic.setText(f"↑{stats['up']} ↓{stats['down']}")
+            self.home_tg_routes.setText(f"{stats['ws']} / {stats['cf']}")
         else:
             self.tile_tg_active.set_value("0" if tst.running else "—")
             self.tile_tg_total.set_value("—")
             self.tile_tg_routes.set_value("—")
             self.tile_tg_traffic.set_value("—")
+            self.home_tg_active.setText("0" if tst.running else "—")
+            self.home_tg_traffic.setText("—")
+            self.home_tg_routes.setText("—")
 
         if tst.exe_exists:
             self.lbl_tg_exe.setText(
@@ -1919,18 +2121,15 @@ class MainWindow(QMainWindow):
         # Settings 2.0
         yt_mode = bk.get_youtube_ws(zdir)
         self.pill_ytws.set_state(yt_mode, "ok" if yt_mode != "disabled" else "muted")
-        if yt_mode in self.yt_radios:
-            self.yt_radios[yt_mode].setChecked(True)
+        self.yt_tiles.set_value(yt_mode)
 
         ip_mode, ip_lines, _ = bk.get_ipset_info(zdir)
         self.pill_ipset.set_state(f"{ip_mode} ({ip_lines})", "info")
-        if ip_mode in self.ip_radios:
-            self.ip_radios[ip_mode].setChecked(True)
+        self.ip_tiles.set_value(ip_mode)
 
         gf = bk.get_game_filter(zdir)
         self.pill_gf.set_state(gf.mode, "ok" if gf.mode != "disabled" else "muted")
-        if gf.mode in self.gf_radios:
-            self.gf_radios[gf.mode].setChecked(True)
+        self.gf_tiles.set_value(gf.mode)
         self.edit_gf_tcp.setText(gf.tcp_range)
         self.edit_gf_udp.setText(gf.udp_range)
         self._update_game_filter_inputs_state()
@@ -1961,6 +2160,25 @@ class MainWindow(QMainWindow):
         self._refresh_tg_tab()
 
     # ------------------------------------------------------------------ Service Actions
+    def _on_hero_orb_clicked(self) -> None:
+        state = bk.query_service_state("zapret")
+        if state == "NOT_INSTALLED":
+            self._on_install_service()
+        else:
+            self._on_pause_resume_service()
+
+    def _on_home_tg_toggle(self, checked: bool) -> None:
+        if checked:
+            if not self.cfg.tg_proxy_exe or not Path(self.cfg.tg_proxy_exe).is_file():
+                self.sw_home_tg.blockSignals(True)
+                self.sw_home_tg.setChecked(False)
+                self.sw_home_tg.blockSignals(False)
+                QMessageBox.warning(self, "TG WS Proxy", "Сначала выберите TgWsProxy_windows.exe во вкладке TG WS Proxy.")
+                return
+            self._on_tg_start()
+        else:
+            self._on_tg_stop()
+
     def _ensure_admin_ui(self) -> bool:
         if bk.is_admin():
             return True
@@ -2114,7 +2332,7 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ Settings Actions
     def _on_save_youtube_ws(self) -> None:
-        mode = next((m for m, rb in self.yt_radios.items() if rb.isChecked()), "ws-disorder")
+        mode = self.yt_tiles.value() or "ws-disorder"
         ok, msg = bk.set_youtube_ws(self.cfg.zapret_dir, mode)
         self.log(msg)
         if ok:
@@ -2125,7 +2343,7 @@ class MainWindow(QMainWindow):
             self.show_toast(f"YouTube WS: {mode}. Переустановите службу для применения.", "info")
 
     def _on_save_ipset(self) -> None:
-        mode = next((m for m, rb in self.ip_radios.items() if rb.isChecked()), "none")
+        mode = self.ip_tiles.value() or "none"
         ok, msg = bk.set_ipset_mode(self.cfg.zapret_dir, mode)
         self.log(msg)
         if not ok:
@@ -2135,7 +2353,7 @@ class MainWindow(QMainWindow):
         self.refresh_all()
 
     def _on_save_game_filter(self) -> None:
-        mode = next((m for m, rb in self.gf_radios.items() if rb.isChecked()), "disabled")
+        mode = self.gf_tiles.value() or "disabled"
         ok, msg = bk.set_game_filter(
             self.cfg.zapret_dir,
             mode,
@@ -2357,6 +2575,102 @@ class MainWindow(QMainWindow):
         self.log(msg)
         if not ok:
             QMessageBox.warning(self, "PowerShell тест", msg)
+
+    def _apply_app_release_info(self, rel: bk.AppReleaseInfo, silent: bool) -> None:
+        if rel.error:
+            if not silent:
+                self.lbl_upd_result.setText(rel.error)
+                self.log(rel.error)
+            return
+
+        if rel.update_available:
+            self._pending_app_release = rel
+            msg = (
+                f"Доступна новая версия ZapretManager: v{rel.remote_version} "
+                f"(сейчас v{rel.local_version}). Ваши списки и настройки сохранятся."
+            )
+            self.lbl_app_banner_update.setText(msg)
+            self.banner_app_update.show()
+            self.btn_update_app.setText(f"Обновить ZapretManager до v{rel.remote_version}")
+            self.btn_update_app.show()
+            self.lbl_upd_result.setText(msg)
+            self.log(f"Найдена новая версия ZapretManager: v{rel.remote_version} (текущая v{rel.local_version}).")
+            if silent and not self.isVisible() and hasattr(self, "tray"):
+                self.tray.showMessage(
+                    "Доступно обновление ZapretManager",
+                    f"Вышла версия v{rel.remote_version}. Откройте окно для обновления в 1 клик.",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    4000,
+                )
+        else:
+            self._pending_app_release = None
+            self.banner_app_update.hide()
+            self.btn_update_app.hide()
+            if not silent:
+                msg = f"Установлена актуальная версия ZapretManager: v{rel.local_version}"
+                self.lbl_upd_result.setText(msg)
+                self.log(msg)
+                self.show_toast(msg, "ok")
+        self._refresh_nav_icons()
+
+    def _auto_check_app_updates_silent(self) -> None:
+        self._run_async(
+            bk.get_latest_app_release,
+            lambda rel: self._apply_app_release_info(rel, silent=True),
+        )
+
+    def _on_check_app_github(self) -> None:
+        self.lbl_upd_result.setText("Проверка последней версии ZapretManager на GitHub...")
+        self._run_async(
+            bk.get_latest_app_release,
+            lambda rel: self._apply_app_release_info(rel, silent=False),
+            busy_btn=self.btn_chk_app_ver,
+            busy_text="Проверка...",
+        )
+
+    def _on_open_app_release_page(self) -> None:
+        if self._pending_app_release and self._pending_app_release.release_url:
+            webbrowser.open(self._pending_app_release.release_url)
+
+    def _on_apply_app_update(self) -> None:
+        rel = self._pending_app_release
+        if rel is None or not rel.update_available:
+            return
+        notes_part = f"\n\nЧто нового:\n{rel.release_notes}" if rel.release_notes else ""
+        ans = QMessageBox.question(
+            self,
+            f"Обновление ZapretManager до v{rel.remote_version}",
+            f"Будет скачан свежий релиз ZapretManager v{rel.remote_version} с GitHub.\n"
+            "• Ваши настройки (app_config.json), списки и служба zapret сохранятся.\n"
+            "• После загрузки программа сама закроется на 1–2 секунды и откроется обновлённой."
+            f"{notes_part}\n\n"
+            "Обновить сейчас?",
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+
+        self.btn_update_app.setEnabled(False)
+        self.lbl_upd_result.setText(f"Скачивание ZapretManager v{rel.remote_version}...")
+        self.log(f"Запуск автообновления ZapretManager до v{rel.remote_version}...")
+
+        def _done(res: tuple[bool, bool, str]) -> None:
+            ok, should_quit, msg = res
+            self.btn_update_app.setEnabled(True)
+            self.lbl_upd_result.setText(msg)
+            self.log(msg)
+            if ok and should_quit:
+                self.show_toast(msg, "ok", 5000)
+                QTimer.singleShot(450, self._quit_app)
+            elif not ok:
+                QMessageBox.information(self, "Обновление ZapretManager", msg)
+
+        self._run_async(
+            bk.download_and_launch_app_update,
+            _done,
+            rel,
+            busy_btn=self.btn_app_banner_update_now,
+            busy_text="Скачивание...",
+        )
 
     def _apply_release_info(self, rel: bk.ReleaseInfo, silent: bool) -> None:
         if rel.error:

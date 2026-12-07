@@ -352,7 +352,7 @@ class TestBackend(unittest.TestCase):
                 self.assertEqual(Path(cfg_mod.detect_tg_proxy_exe()).resolve(), bundled_exe.resolve())
 
     def test_v120_benchmark_helpers_and_sanitized_report(self) -> None:
-        self.assertEqual(APP_VERSION, "1.3.0")
+        self.assertEqual(APP_VERSION, "2.0.0")
 
         quick = bk.select_benchmark_strategies(ZDIR, full=False)
         full = bk.select_benchmark_strategies(ZDIR, full=True)
@@ -379,10 +379,63 @@ class TestBackend(unittest.TestCase):
             diag_items=[bk.DiagnosticItem("bfe", "BFE", "ok", "Running")],
             test_results=[bk.ConnectivityResult("YouTube", "https://www.youtube.com", "200", 0.5, True, "Доступен")],
         )
-        self.assertIn("ZapretManager v1.3.0 Report", report)
+        self.assertIn("ZapretManager v2.0.0 Report", report)
         self.assertIn("TG WS Proxy:", report)
         self.assertIn("YouTube: HTTP 200", report)
         self.assertNotIn(str(Path.home()), report)
+
+    def test_v200_app_self_update_helpers(self) -> None:
+        rel = bk.parse_app_release_payload(
+            {
+                "tag_name": "v2.1.0",
+                "html_url": "https://github.com/NixonEs/ZapretManager/releases/tag/v2.1.0",
+                "body": "Новые функции и фиксы",
+                "assets": [
+                    {
+                        "name": "ZapretManager-v2.1.0-portable.zip",
+                        "browser_download_url": "https://example.invalid/ZapretManager-v2.1.0-portable.zip",
+                    }
+                ],
+            },
+            local_version="2.0.0",
+        )
+        self.assertTrue(rel.update_available)
+        self.assertEqual(rel.remote_version, "2.1.0")
+        self.assertTrue(rel.zip_url.endswith("ZapretManager-v2.1.0-portable.zip"))
+
+        rel_same = bk.parse_app_release_payload({"tag_name": "v2.0.0", "assets": []}, local_version="2.0.0")
+        self.assertFalse(rel_same.update_available)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            good_zip = tmp_p / "good.zip"
+            with zipfile.ZipFile(good_zip, "w") as zf:
+                zf.writestr("ZapretManager/ZapretManager.exe", b"MZ")
+                zf.writestr("ZapretManager/_internal/base.pyd", b"pyd")
+                zf.writestr("ZapretManager/README.txt", "ok")
+
+            stage_ok = tmp_p / "stage_ok"
+            ok, payload_dir, err = bk.stage_app_update_zip(good_zip, stage_ok)
+            self.assertTrue(ok, err)
+            self.assertIsNotNone(payload_dir)
+            self.assertTrue((payload_dir / "ZapretManager.exe").is_file())
+
+            script = bk.generate_self_update_script(payload_dir, tmp_p / "app", 12345, stage_ok)
+            self.assertIn("12345", script)
+            self.assertIn("ZapretManager.exe", script)
+            self.assertIn("_internal", script)
+
+            bad_zip = tmp_p / "bad.zip"
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.writestr("readme.txt", "incomplete")
+            ok_bad, _, _ = bk.stage_app_update_zip(bad_zip, tmp_p / "stage_bad")
+            self.assertFalse(ok_bad)
+
+            slip_zip = tmp_p / "slip.zip"
+            with zipfile.ZipFile(slip_zip, "w") as zf:
+                zf.writestr("../escape.txt", "bad")
+            ok_slip, _, _ = bk.stage_app_update_zip(slip_zip, tmp_p / "stage_slip")
+            self.assertFalse(ok_slip)
 
     def test_v130_config_ui_state_persistence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

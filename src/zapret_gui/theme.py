@@ -15,7 +15,7 @@ from PySide6.QtWidgets import QProxyStyle, QStyle, QStyleFactory, QStyleOption, 
 
 
 class ZapretStyle(QProxyStyle):
-    """Custom Fusion-based style drawing crisp blue checkboxes, radios, and combobox chevrons."""
+    """Obsidian Fusion-based style drawing emerald checkboxes, radios, and crisp chevrons."""
 
     def __init__(self, base: str = "Fusion") -> None:
         super().__init__(QStyleFactory.create(base) or base)
@@ -57,27 +57,27 @@ class ZapretStyle(QProxyStyle):
         box = self._centered_box(QRectF(option.rect), 16.0)
 
         if focused and enabled:
-            painter.setPen(QPen(QColor("#60A5FA"), 1.3))
+            painter.setPen(QPen(QColor("#22D3EE"), 1.3))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRoundedRect(box.adjusted(-1.5, -1.5, 1.5, 1.5), 5.0, 5.0)
 
         if not enabled:
-            fill = QColor("#1D2638") if (checked or indeterminate) else QColor("#121722")
-            border = QColor("#29344A")
+            fill = QColor("#172824") if (checked or indeterminate) else QColor("#11151D")
+            border = QColor("#25303F")
         elif checked or indeterminate:
-            fill = QColor("#4D88FF") if hover else QColor("#3B7BFF")
-            border = QColor("#74A5FF")
+            fill = QColor("#18CC8F") if hover else QColor("#10B981")
+            border = QColor("#34D399")
         else:
-            fill = QColor("#141B29") if hover else QColor("#0F141F")
-            border = QColor("#5B8CFF") if hover else QColor("#384561")
+            fill = QColor("#151C26") if hover else QColor("#0D1016")
+            border = QColor("#34D399") if hover else QColor("#334155")
 
         painter.setBrush(fill)
         painter.setPen(QPen(border, 1.3))
         painter.drawRoundedRect(box.adjusted(0.5, 0.5, -0.5, -0.5), 4.0, 4.0)
 
         if checked:
-            mark_color = QColor("#8CA1C4") if not enabled else QColor("#FFFFFF")
-            pen = QPen(mark_color, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            mark_color = QColor("#6EE7B7") if not enabled else QColor("#04130D")
+            pen = QPen(mark_color, 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
             painter.setPen(pen)
             x, y, w, h = box.x(), box.y(), box.width(), box.height()
             poly = QPolygonF(
@@ -89,8 +89,8 @@ class ZapretStyle(QProxyStyle):
             )
             painter.drawPolyline(poly)
         elif indeterminate:
-            mark_color = QColor("#8CA1C4") if not enabled else QColor("#FFFFFF")
-            painter.setPen(QPen(mark_color, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            mark_color = QColor("#6EE7B7") if not enabled else QColor("#04130D")
+            painter.setPen(QPen(mark_color, 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             cy = box.center().y()
             painter.drawLine(QPointF(box.left() + 4.0, cy), QPointF(box.right() - 4.0, cy))
 
@@ -109,30 +109,29 @@ class ZapretStyle(QProxyStyle):
         circle = self._centered_box(QRectF(option.rect), 16.0)
 
         if focused and enabled:
-            painter.setPen(QPen(QColor("#60A5FA"), 1.3))
+            painter.setPen(QPen(QColor("#22D3EE"), 1.3))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawEllipse(circle.adjusted(-1.5, -1.5, 1.5, 1.5))
 
         if not enabled:
-            fill = QColor("#1D2638") if checked else QColor("#121722")
-            border = QColor("#29344A")
+            fill = QColor("#172824") if checked else QColor("#11151D")
+            border = QColor("#25303F")
         elif checked:
-            fill = QColor("#4D88FF") if hover else QColor("#3B7BFF")
-            border = QColor("#74A5FF")
+            fill = QColor("#18CC8F") if hover else QColor("#10B981")
+            border = QColor("#34D399")
         else:
-            fill = QColor("#141B29") if hover else QColor("#0F141F")
-            border = QColor("#5B8CFF") if hover else QColor("#384561")
+            fill = QColor("#151C26") if hover else QColor("#0D1016")
+            border = QColor("#34D399") if hover else QColor("#334155")
 
         painter.setBrush(fill)
         painter.setPen(QPen(border, 1.3))
         painter.drawEllipse(circle.adjusted(0.5, 0.5, -0.5, -0.5))
 
         if checked:
-            dot_color = QColor("#8CA1C4") if not enabled else QColor("#FFFFFF")
+            dot_color = QColor("#6EE7B7") if not enabled else QColor("#04130D")
             painter.setBrush(dot_color)
             painter.setPen(Qt.PenStyle.NoPen)
-            c = circle.center()
-            painter.drawEllipse(c, 3.1, 3.1)
+            painter.drawEllipse(circle.center(), 3.2, 3.2)
 
         painter.restore()
 
@@ -144,11 +143,11 @@ class ZapretStyle(QProxyStyle):
         enabled = bool(state & QStyle.StateFlag.State_Enabled)
         hover = bool(state & (QStyle.StateFlag.State_MouseOver | QStyle.StateFlag.State_On | QStyle.StateFlag.State_Sunken))
         if not enabled:
-            color = QColor("#4B5568")
+            color = QColor("#475569")
         elif hover:
-            color = QColor("#F1F5F9")
+            color = QColor("#F3F6FA")
         else:
-            color = QColor("#9CA8BE")
+            color = QColor("#8B97A8")
 
         pen = QPen(color, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
@@ -167,20 +166,20 @@ class ZapretStyle(QProxyStyle):
 
 DARK_QSS = """
 QMainWindow, QDialog {
-    background-color: #0B0F17;
-    color: #E6EAF2;
+    background-color: #090B0E;
+    color: #F3F6FA;
     font-family: "Segoe UI", "Inter", sans-serif;
     font-size: 13px;
 }
 
 QWidget {
-    color: #E6EAF2;
+    color: #F3F6FA;
     font-family: "Segoe UI", "Inter", sans-serif;
 }
 
 #Sidebar {
-    background-color: #121723;
-    border-right: 1px solid #222B3E;
+    background-color: #0E1116;
+    border-right: 1px solid #1C222B;
 }
 
 #AppTitle {
@@ -191,15 +190,15 @@ QWidget {
 
 #AppSubtitle {
     font-size: 11px;
-    color: #9CA8BE;
+    color: #8B97A8;
 }
 
 QPushButton#NavBtn {
     background-color: transparent;
     border: 1px solid transparent;
     border-left: 3px solid transparent;
-    border-radius: 9px;
-    color: #A8B3C7;
+    border-radius: 10px;
+    color: #9AA6B8;
     text-align: left;
     padding: 10px 12px 10px 11px;
     font-size: 13px;
@@ -207,48 +206,54 @@ QPushButton#NavBtn {
 }
 
 QPushButton#NavBtn:hover {
-    background-color: #1A2132;
-    color: #FFFFFF;
+    background-color: #161B24;
+    color: #F3F6FA;
 }
 
 QPushButton#NavBtn:checked {
-    background-color: #1B2640;
-    border: 1px solid #2F467A;
-    border-left: 3px solid #3B7BFF;
+    background-color: #10241E;
+    border: 1px solid #1E4D3B;
+    border-left: 3px solid #10B981;
     color: #FFFFFF;
     font-weight: 600;
 }
 
 QPushButton#NavBtn:focus {
-    border-color: #5B8CFF;
+    border-color: #22D3EE;
 }
 
 QFrame#Card {
-    background-color: #161C29;
-    border: 1px solid #263147;
-    border-radius: 12px;
+    background-color: #12161D;
+    border: 1px solid #202733;
+    border-radius: 14px;
+}
+
+QFrame#HeroCard {
+    background-color: #12181E;
+    border: 1px solid #223438;
+    border-radius: 16px;
 }
 
 QFrame#SidebarStatusCard {
-    background-color: #161D2B;
-    border: 1px solid #27324A;
-    border-radius: 10px;
+    background-color: #131720;
+    border: 1px solid #222A37;
+    border-radius: 12px;
 }
 
 QFrame#MetricTile {
-    background-color: #101521;
-    border: 1px solid #232E45;
-    border-radius: 10px;
+    background-color: #0F131A;
+    border: 1px solid #222B39;
+    border-radius: 12px;
 }
 
 QLabel#MetricLabel {
-    color: #9CA8BE;
+    color: #8B97A8;
     font-size: 11px;
     font-weight: 600;
 }
 
 QLabel#MetricValue {
-    color: #F8FAFC;
+    color: #F3F6FA;
     font-size: 16px;
     font-weight: 700;
 }
@@ -256,24 +261,56 @@ QLabel#MetricValue {
 QFrame#BannerWarn {
     background-color: rgba(245, 158, 11, 0.14);
     border: 1px solid rgba(245, 158, 11, 0.45);
-    border-radius: 10px;
+    border-radius: 12px;
 }
 
 QFrame#BannerInfo {
-    background-color: rgba(59, 123, 255, 0.14);
-    border: 1px solid rgba(91, 140, 255, 0.55);
-    border-radius: 10px;
+    background-color: rgba(6, 182, 212, 0.13);
+    border: 1px solid rgba(34, 211, 238, 0.48);
+    border-radius: 12px;
+}
+
+QFrame#BannerAppUpdate {
+    background-color: rgba(16, 185, 129, 0.14);
+    border: 1px solid rgba(52, 211, 153, 0.55);
+    border-radius: 12px;
 }
 
 QFrame#ToastFrame {
-    background-color: #1B2335;
-    border: 1px solid #35476B;
-    border-left: 4px solid #3B7BFF;
-    border-radius: 10px;
+    background-color: #161C24;
+    border: 1px solid #2A3544;
+    border-left: 4px solid #10B981;
+    border-radius: 11px;
+}
+
+QFrame#LogDrawer {
+    background-color: #12161D;
+    border: 1px solid #202733;
+    border-radius: 12px;
+}
+
+QPushButton#LogDrawerBtn {
+    background-color: transparent;
+    border: none;
+    border-radius: 8px;
+    padding: 4px 6px;
+    text-align: left;
+    color: #DCE4EE;
+    font-weight: 600;
+}
+
+QPushButton#LogDrawerBtn:hover {
+    background-color: #171D27;
 }
 
 QLabel#PageTitle {
-    font-size: 21px;
+    font-size: 22px;
+    font-weight: 700;
+    color: #FFFFFF;
+}
+
+QLabel#HeroTitle {
+    font-size: 22px;
     font-weight: 700;
     color: #FFFFFF;
 }
@@ -281,149 +318,199 @@ QLabel#PageTitle {
 QLabel#SectionTitle {
     font-size: 15px;
     font-weight: 600;
-    color: #F3F6FC;
+    color: #F3F6FA;
 }
 
 QLabel#MutedText {
-    color: #9CA8BE;
+    color: #8B97A8;
     font-size: 12px;
 }
 
+QLabel#ModeChip {
+    background-color: #161C25;
+    border: 1px solid #263142;
+    border-radius: 8px;
+    padding: 4px 10px;
+    font-size: 11px;
+    color: #D2DCE8;
+    font-weight: 500;
+}
+
 QLabel#ReadOnlyBadge {
-    background-color: #1E2738;
-    border: 1px solid #33415C;
+    background-color: #181E28;
+    border: 1px solid #2C3646;
     border-radius: 8px;
     padding: 3px 9px;
-    color: #9CA8BE;
+    color: #8B97A8;
     font-size: 11px;
     font-weight: 600;
 }
 
 QLabel#EmptyState {
-    background-color: #0F141F;
-    border: 1px dashed #2A364F;
-    border-radius: 10px;
-    color: #9CA8BE;
+    background-color: #0D1016;
+    border: 1px dashed #252E3D;
+    border-radius: 12px;
+    color: #8B97A8;
     font-size: 13px;
     padding: 24px;
 }
 
 QPushButton {
-    background-color: #20283A;
-    border: 1px solid #303C54;
-    border-radius: 8px;
+    background-color: #181E28;
+    border: 1px solid #283242;
+    border-radius: 9px;
     padding: 8px 14px;
-    color: #E6EAF2;
+    color: #EDF2F7;
     font-weight: 500;
 }
 
 QPushButton:hover {
-    background-color: #29344B;
-    border-color: #445578;
+    background-color: #202836;
+    border-color: #39485E;
 }
 
 QPushButton:pressed {
-    background-color: #1A2130;
+    background-color: #131820;
 }
 
 QPushButton:focus, QToolButton:focus {
-    border: 1px solid #60A5FA;
+    border: 1px solid #22D3EE;
 }
 
 QPushButton:disabled {
-    background-color: #151A26;
-    color: #5E6A82;
-    border-color: #202738;
+    background-color: #12161E;
+    color: #556173;
+    border-color: #1C222D;
 }
 
 QPushButton#PrimaryBtn {
-    background-color: #3B7BFF;
-    border: 1px solid #558EFF;
-    color: #FFFFFF;
-    font-weight: 600;
+    background-color: #10B981;
+    border: 1px solid #34D399;
+    color: #04130D;
+    font-weight: 700;
 }
 
 QPushButton#PrimaryBtn:hover {
-    background-color: #4D88FF;
+    background-color: #18CC8F;
+}
+
+QPushButton#PrimaryBtn:pressed {
+    background-color: #0EA372;
 }
 
 QPushButton#PrimaryBtn:disabled {
-    background-color: #1D3566;
-    border-color: #294680;
-    color: #8CA6D9;
+    background-color: #13382D;
+    border-color: #1B4D3E;
+    color: #6EA893;
+}
+
+QPushButton#AccentBtn {
+    background-color: rgba(6, 182, 212, 0.14);
+    border: 1px solid rgba(34, 211, 238, 0.45);
+    color: #67E8F9;
+    font-weight: 600;
+}
+
+QPushButton#AccentBtn:hover {
+    background-color: rgba(6, 182, 212, 0.24);
+    border-color: #22D3EE;
+}
+
+QPushButton#AccentBtn:disabled {
+    background-color: #111C21;
+    border-color: #1D3038;
+    color: #547A82;
 }
 
 QPushButton#SuccessBtn {
-    background-color: #16804B;
-    border: 1px solid #22A061;
+    background-color: #147D56;
+    border: 1px solid #22A875;
     color: #FFFFFF;
     font-weight: 600;
 }
 
 QPushButton#SuccessBtn:hover {
-    background-color: #1B9759;
+    background-color: #189466;
 }
 
 QPushButton#SuccessBtn:disabled {
-    background-color: #123D28;
-    border-color: #1A5438;
-    color: #70A388;
+    background-color: #113427;
+    border-color: #194A38;
+    color: #689986;
 }
 
 QPushButton#DangerBtn {
-    background-color: rgba(239, 68, 68, 0.14);
-    border: 1px solid rgba(239, 68, 68, 0.48);
+    background-color: rgba(239, 68, 68, 0.13);
+    border: 1px solid rgba(239, 68, 68, 0.45);
     color: #FCA5A5;
     font-weight: 600;
 }
 
 QPushButton#DangerBtn:hover {
-    background-color: rgba(239, 68, 68, 0.26);
+    background-color: rgba(239, 68, 68, 0.25);
 }
 
 QPushButton#DangerBtn:disabled {
-    background-color: #1A1721;
-    border-color: #2E242E;
-    color: #6B575E;
+    background-color: #171419;
+    border-color: #2B2027;
+    color: #665258;
 }
 
 QPushButton#WarnBtn {
-    background-color: rgba(245, 158, 11, 0.16);
-    border: 1px solid rgba(245, 158, 11, 0.52);
+    background-color: rgba(245, 158, 11, 0.15);
+    border: 1px solid rgba(245, 158, 11, 0.50);
     color: #FCD34D;
     font-weight: 600;
 }
 
 QPushButton#WarnBtn:hover {
-    background-color: rgba(245, 158, 11, 0.27);
+    background-color: rgba(245, 158, 11, 0.26);
 }
 
 QPushButton#WarnBtn:disabled {
-    background-color: #1D1B1A;
-    border-color: #362F24;
-    color: #756951;
+    background-color: #191815;
+    border-color: #302B20;
+    color: #70644E;
+}
+
+QPushButton#OptionTile {
+    background-color: #161B24;
+    border: 1px solid #252E3D;
+    border-radius: 11px;
+    padding: 0px;
+    text-align: left;
+}
+
+QPushButton#OptionTile:hover {
+    background-color: #1B222D;
+    border-color: #37465C;
+}
+
+QPushButton#OptionTile:checked {
+    background-color: #0F261F;
+    border: 2px solid #10B981;
 }
 
 QPushButton#CollapseBtn {
-    background-color: #111623;
-    border: 1px solid #253047;
-    border-radius: 8px;
+    background-color: #0F131A;
+    border: 1px solid #222B39;
+    border-radius: 9px;
     padding: 8px 12px;
     text-align: left;
-    color: #D2DAE9;
+    color: #D5DEE9;
     font-weight: 600;
 }
 
 QPushButton#CollapseBtn:hover {
-    background-color: #171E2F;
-    border-color: #36476A;
+    background-color: #151B24;
+    border-color: #324054;
 }
 
 QToolButton#InfoBtn {
-    background-color: #20283A;
-    border: 1px solid #354361;
+    background-color: #1A202B;
+    border: 1px solid #2E394B;
     border-radius: 10px;
-    color: #93B4FF;
+    color: #6EE7B7;
     font-weight: 700;
     font-size: 11px;
     min-width: 20px;
@@ -433,34 +520,35 @@ QToolButton#InfoBtn {
 }
 
 QToolButton#InfoBtn:hover {
-    background-color: #2E3D5E;
+    background-color: #19342C;
     color: #FFFFFF;
-    border-color: #5B8CFF;
+    border-color: #10B981;
 }
 
 QToolButton#GhostIconBtn {
-    background-color: #182032;
-    border: 1px solid #2D3952;
-    border-radius: 8px;
-    color: #B4C0D4;
+    background-color: #171D26;
+    border: 1px solid #283344;
+    border-radius: 9px;
+    color: #A8B5C6;
     padding: 4px;
     min-width: 30px;
     min-height: 28px;
 }
 
 QToolButton#GhostIconBtn:hover {
-    background-color: #24304A;
-    border-color: #4D628C;
+    background-color: #1E2836;
+    border-color: #34D399;
     color: #FFFFFF;
 }
 
 QComboBox, QLineEdit, QPlainTextEdit, QTextEdit {
-    background-color: #0F141F;
-    border: 1px solid #2C3750;
-    border-radius: 8px;
+    background-color: #0D1016;
+    border: 1px solid #252E3C;
+    border-radius: 9px;
     padding: 7px 10px;
-    color: #E6EAF2;
-    selection-background-color: #3B7BFF;
+    color: #F3F6FA;
+    selection-background-color: #10B981;
+    selection-color: #04130D;
 }
 
 QComboBox {
@@ -468,27 +556,27 @@ QComboBox {
 }
 
 QComboBox:hover, QLineEdit:hover, QPlainTextEdit:hover {
-    border-color: #3D4E70;
+    border-color: #37455B;
 }
 
 QComboBox:focus, QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus {
-    border-color: #5B8CFF;
+    border-color: #22D3EE;
 }
 
 QComboBox:disabled, QLineEdit:disabled, QPlainTextEdit:disabled {
-    background-color: #121622;
-    border-color: #1F2739;
-    color: #636F87;
+    background-color: #0F1319;
+    border-color: #1B222D;
+    color: #5C677A;
 }
 
 QComboBox QAbstractItemView {
-    background-color: #161C29;
-    border: 1px solid #354463;
-    border-radius: 6px;
+    background-color: #12161D;
+    border: 1px solid #2B3648;
+    border-radius: 8px;
     padding: 4px;
-    selection-background-color: #274480;
+    selection-background-color: #12382D;
     selection-color: #FFFFFF;
-    color: #E6EAF2;
+    color: #F3F6FA;
     outline: 0;
 }
 
@@ -499,101 +587,101 @@ QPlainTextEdit#MonoEditor, QTextEdit#MonoLog {
 }
 
 QTabWidget::pane {
-    border: 1px solid #263147;
-    border-radius: 10px;
-    background-color: #161C29;
+    border: 1px solid #202733;
+    border-radius: 12px;
+    background-color: #12161D;
     top: -1px;
 }
 
 QTabBar::tab {
-    background-color: #111622;
-    border: 1px solid #253046;
+    background-color: #0E1117;
+    border: 1px solid #1E2532;
     border-bottom: none;
-    border-top-left-radius: 8px;
-    border-top-right-radius: 8px;
+    border-top-left-radius: 9px;
+    border-top-right-radius: 9px;
     padding: 8px 14px;
     margin-right: 4px;
-    color: #9CA8BE;
+    color: #8B97A8;
 }
 
 QTabBar::tab:hover:!selected {
-    background-color: #171E2E;
-    color: #E6EAF2;
+    background-color: #151A23;
+    color: #F3F6FA;
 }
 
 QTabBar::tab:selected {
-    background-color: #161C29;
+    background-color: #12161D;
     color: #FFFFFF;
     font-weight: 600;
-    border-color: #3B5B9C;
+    border-color: #1F5240;
 }
 
 QTableWidget {
-    background-color: #0F141F;
-    border: 1px solid #253046;
-    border-radius: 8px;
-    gridline-color: #1E273A;
-    alternate-background-color: #131926;
-    selection-background-color: #233B6E;
+    background-color: #0D1016;
+    border: 1px solid #202733;
+    border-radius: 10px;
+    gridline-color: #19202B;
+    alternate-background-color: #10151D;
+    selection-background-color: #13382D;
     selection-color: #FFFFFF;
 }
 
 QTableCornerButton::section {
-    background-color: #171E2E;
+    background-color: #151A22;
     border: none;
-    border-bottom: 1px solid #253046;
+    border-bottom: 1px solid #202733;
 }
 
 QHeaderView::section {
-    background-color: #171E2E;
-    color: #A4B0C6;
+    background-color: #151A22;
+    color: #9AA6B8;
     border: none;
-    border-bottom: 1px solid #253046;
+    border-bottom: 1px solid #202733;
     padding: 7px 10px;
     font-weight: 600;
 }
 
 QListWidget {
-    background-color: #0F141F;
-    border: 1px solid #253046;
-    border-radius: 8px;
+    background-color: #0D1016;
+    border: 1px solid #202733;
+    border-radius: 10px;
     padding: 4px;
     outline: 0;
 }
 
 QListWidget::item {
     padding: 6px 8px;
-    border-radius: 6px;
-    color: #E6EAF2;
+    border-radius: 7px;
+    color: #F3F6FA;
 }
 
 QListWidget::item:hover {
-    background-color: #1A2234;
+    background-color: #161C26;
 }
 
 QListWidget::item:selected {
-    background-color: #233B6E;
+    background-color: #13382D;
     color: #FFFFFF;
 }
 
 QProgressBar {
-    background-color: #101521;
-    border: 1px solid #253046;
+    background-color: #0D1117;
+    border: 1px solid #222A37;
     border-radius: 7px;
     text-align: center;
-    color: #E6EAF2;
+    color: #F3F6FA;
     font-size: 11px;
     font-weight: 600;
     min-height: 16px;
 }
 
 QProgressBar::chunk {
-    background-color: #3B7BFF;
+    background-color: #10B981;
     border-radius: 6px;
 }
 
 QProgressBar#BusyBar {
-    background-color: #121723;
+    background-color: #0E1116;
     border: none;
     border-radius: 0px;
     min-height: 3px;
@@ -601,25 +689,25 @@ QProgressBar#BusyBar {
 }
 
 QProgressBar#BusyBar::chunk {
-    background-color: #3B7BFF;
+    background-color: #10B981;
     border-radius: 0px;
 }
 
 QToolTip {
-    background-color: #1B2335;
-    border: 1px solid #3C507A;
-    border-radius: 6px;
-    color: #F1F5F9;
+    background-color: #161D26;
+    border: 1px solid #2D404B;
+    border-radius: 7px;
+    color: #F3F6FA;
     padding: 6px 10px;
     font-size: 12px;
 }
 
 QMenu {
-    background-color: #161C29;
-    border: 1px solid #2E3A54;
-    border-radius: 8px;
+    background-color: #12161D;
+    border: 1px solid #263040;
+    border-radius: 9px;
     padding: 6px;
-    color: #E6EAF2;
+    color: #F3F6FA;
 }
 
 QMenu::item {
@@ -628,23 +716,23 @@ QMenu::item {
 }
 
 QMenu::item:selected {
-    background-color: #233B6E;
+    background-color: #13382D;
     color: #FFFFFF;
 }
 
 QMenu::item:disabled {
-    color: #5E6A82;
+    color: #556173;
 }
 
 QMenu::separator {
     height: 1px;
-    background: #253046;
+    background: #202733;
     margin: 4px 8px;
 }
 
 QScrollArea, QScrollArea > QWidget > QWidget, #ScrollPage {
     border: none;
-    background-color: #0B0F17;
+    background-color: #090B0E;
 }
 
 QScrollBar:vertical {
@@ -654,13 +742,13 @@ QScrollBar:vertical {
 }
 
 QScrollBar::handle:vertical {
-    background: #2E3850;
+    background: #283242;
     border-radius: 4px;
     min-height: 30px;
 }
 
 QScrollBar::handle:vertical:hover {
-    background: #445376;
+    background: #3B4960;
 }
 
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
@@ -669,22 +757,22 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
 
 QCheckBox, QRadioButton {
     spacing: 8px;
-    color: #E2E8F4;
+    color: #E2E8F0;
     padding: 2px 4px;
     border-radius: 6px;
 }
 
 QCheckBox:focus, QRadioButton:focus {
-    background-color: rgba(59, 123, 255, 0.12);
+    background-color: rgba(16, 185, 129, 0.12);
 }
 
 QCheckBox:disabled, QRadioButton:disabled {
-    color: #636F87;
+    color: #5C677A;
 }
 """
 
 
-def create_nav_icon(name: str, color: str = "#9CA8BE", size: int = 18, badge: bool = False) -> QIcon:
+def create_nav_icon(name: str, color: str = "#8B97A8", size: int = 18, badge: bool = False) -> QIcon:
     """Render crisp 2x HiDPI vector outline icons with QPainter (no QtSvg dependency)."""
     dpr = 2
     pix = QPixmap(size * dpr, size * dpr)
@@ -715,7 +803,6 @@ def create_nav_icon(name: str, color: str = "#9CA8BE", size: int = 18, badge: bo
         p.drawPath(shield)
         p.drawPolyline(QPolygonF([QPointF(8.8, 12.2), QPointF(11.1, 14.5), QPointF(15.5, 9.6)]))
     elif name == "settings":
-        # Three horizontal sliders
         for y, kx in ((6.5, 15.0), (12.0, 9.0), (17.5, 14.0)):
             p.drawLine(QPointF(4, y), QPointF(kx - 2.3, y))
             p.drawLine(QPointF(kx + 2.3, y), QPointF(20, y))
@@ -781,10 +868,45 @@ def create_nav_icon(name: str, color: str = "#9CA8BE", size: int = 18, badge: bo
         p.setBrush(QColor(color))
         p.setPen(Qt.PenStyle.NoPen)
         p.drawEllipse(QPointF(12, 16.8), 1.0, 1.0)
+    elif name == "power":
+        p.drawLine(QPointF(12, 3.5), QPointF(12, 11.5))
+        p.drawArc(QRectF(5, 5.5, 14, 14), 130 * 16, 280 * 16)
+    elif name == "play":
+        tri = QPolygonF([QPointF(7.5, 5), QPointF(18.5, 12), QPointF(7.5, 19)])
+        p.drawPolygon(tri)
+    elif name == "pause":
+        p.drawLine(QPointF(9, 5.5), QPointF(9, 18.5))
+        p.drawLine(QPointF(15, 5.5), QPointF(15, 18.5))
+    elif name == "refresh":
+        p.drawArc(QRectF(4.5, 4.5, 15, 15), 40 * 16, 290 * 16)
+        p.drawPolyline(QPolygonF([QPointF(15.5, 4.8), QPointF(19.2, 5.2), QPointF(18.5, 9.0)]))
+    elif name == "bolt":
+        bolt = QPolygonF(
+            [
+                QPointF(13.5, 3.2),
+                QPointF(6.2, 13.0),
+                QPointF(11.6, 13.0),
+                QPointF(10.2, 20.8),
+                QPointF(17.8, 10.6),
+                QPointF(12.2, 10.6),
+            ]
+        )
+        p.drawPolygon(bolt)
+    elif name == "terminal":
+        p.drawRoundedRect(QRectF(3.5, 4.5, 17, 15), 2.5, 2.5)
+        p.drawPolyline(QPolygonF([QPointF(7.2, 9.5), QPointF(10.5, 12.2), QPointF(7.2, 15.0)]))
+        p.drawLine(QPointF(12.2, 15.0), QPointF(16.5, 15.0))
+    elif name == "arrow_right":
+        p.drawLine(QPointF(5, 12), QPointF(19, 12))
+        p.drawPolyline(QPolygonF([QPointF(13.5, 6.5), QPointF(19, 12), QPointF(13.5, 17.5)]))
+    elif name == "download":
+        p.drawLine(QPointF(12, 4), QPointF(12, 15.5))
+        p.drawPolyline(QPolygonF([QPointF(7.5, 11.2), QPointF(12, 15.8), QPointF(16.5, 11.2)]))
+        p.drawPolyline(QPolygonF([QPointF(5, 16.5), QPointF(5, 19.5), QPointF(19, 19.5), QPointF(19, 16.5)]))
 
     if badge:
-        p.setBrush(QColor("#3B7BFF"))
-        p.setPen(QPen(QColor("#121723"), 2.0))
+        p.setBrush(QColor("#10B981"))
+        p.setPen(QPen(QColor("#0E1116"), 2.0))
         p.drawEllipse(QPointF(19.5, 4.5), 3.3, 3.3)
 
     p.end()
@@ -801,8 +923,8 @@ def create_app_icon(active: bool = True) -> QIcon:
 
     grad = QLinearGradient(0, 0, size, size)
     if active:
-        grad.setColorAt(0.0, QColor("#3B7BFF"))
-        grad.setColorAt(1.0, QColor("#1D4ED8"))
+        grad.setColorAt(0.0, QColor("#10B981"))
+        grad.setColorAt(1.0, QColor("#0D9488"))
     else:
         grad.setColorAt(0.0, QColor("#475569"))
         grad.setColorAt(1.0, QColor("#1E293B"))
@@ -816,7 +938,7 @@ def create_app_icon(active: bool = True) -> QIcon:
     shield.closeSubpath()
 
     p.fillPath(shield, grad)
-    p.setPen(QPen(QColor(255, 255, 255, 70), 2))
+    p.setPen(QPen(QColor(255, 255, 255, 75), 2))
     p.drawPath(shield)
 
     # Lightning bolt inside shield
@@ -831,9 +953,9 @@ def create_app_icon(active: bool = True) -> QIcon:
     p.fillPath(bolt, QColor("#FFFFFF"))
 
     # Status dot
-    dot_color = QColor("#22C55E") if active else QColor("#EF4444")
+    dot_color = QColor("#34D399") if active else QColor("#EF4444")
     p.setBrush(dot_color)
-    p.setPen(QPen(QColor("#0B0F17"), 3))
+    p.setPen(QPen(QColor("#090B0E"), 3))
     p.drawEllipse(42, 42, 16, 16)
 
     p.end()

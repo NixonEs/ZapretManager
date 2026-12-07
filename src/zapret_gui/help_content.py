@@ -71,12 +71,11 @@ TOOLTIPS: dict[str, tuple[str, str]] = {
         "stun2 или tls_clienthello_max_ru) и перезапустить службу.",
     ),
     "auto_updates": (
-        "Автопроверка и обновление Zapret",
-        "При включённой опции ZapretManager при запуске тихо проверяет свежие релизы Flowseal на GitHub "
-        "(и управляет флагом utils\\check_updates.enabled для .bat).\n\n"
-        "Если вышла новая версия, сверху на «Главной» появляется уведомление с кнопкой «Обновить сейчас» — "
-        "программа сама скачает релиз, сохранит ваши пользовательские списки, YouTube WS, Game Filter, IPSet "
-        "и переустановит службу на ту же стратегию.",
+        "Автопроверка и обновление ZapretManager / Zapret / TG Proxy",
+        "При включённой опции ZapretManager при запуске тихо проверяет новые релизы самой программы (NixonEs/ZapretManager), "
+        "а также релизы Zapret и TG WS Proxy на GitHub.\n\n"
+        "Когда выходит обновление, сверху на «Главной» появляется уведомление с кнопкой обновления в 1 клик — "
+        "все ваши списки, настройки и конфиги сохраняются.",
     ),
     "lists_exclude": (
         "Исключения доменов (list-exclude-user.txt)",
@@ -118,7 +117,9 @@ TOOLTIPS: dict[str, tuple[str, str]] = {
         "проверяет стратегии и DPI TCP 16-20.",
     ),
     "updates_hosts": (
-        "Обновление Zapret, IPSet и Hosts",
+        "Обновление ZapretManager, Zapret, IPSet и Hosts",
+        "• Проверить ZapretManager — проверяет новую версию самого GUI на GitHub (NixonEs/ZapretManager) и при наличии позволяет "
+        "скачать обновление и автоматически перезапустить программу.\n"
         "• Проверить версию на GitHub — проверяет наличие новой версии zapret-discord-youtube; при наличии обновления "
         "позволяет скачать и установить его в 1 клик с сохранением ваших списков и настроек.\n"
         "• Обновить IPSet — скачивает актуальный ipset-service.txt с GitHub в lists\\ipset-all.txt.\n"
