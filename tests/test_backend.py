@@ -356,7 +356,7 @@ class TestBackend(unittest.TestCase):
                 self.assertEqual(Path(cfg_mod.detect_tg_proxy_exe()).resolve(), bundled_exe.resolve())
 
     def test_v120_benchmark_helpers_and_sanitized_report(self) -> None:
-        self.assertEqual(APP_VERSION, "2.0.7")
+        self.assertEqual(APP_VERSION, "2.0.8")
 
         quick = bk.select_benchmark_strategies(ZDIR, full=False)
         full = bk.select_benchmark_strategies(ZDIR, full=True)
@@ -383,7 +383,7 @@ class TestBackend(unittest.TestCase):
             diag_items=[bk.DiagnosticItem("bfe", "BFE", "ok", "Running")],
             test_results=[bk.ConnectivityResult("YouTube", "https://www.youtube.com", "200", 0.5, True, "Доступен")],
         )
-        self.assertIn("ZapretManager v2.0.7 Report", report)
+        self.assertIn("ZapretManager v2.0.8 Report", report)
         self.assertIn("TG WS Proxy:", report)
         self.assertIn("YouTube: HTTP 200", report)
         self.assertNotIn(str(Path.home()), report)
@@ -434,6 +434,8 @@ class TestBackend(unittest.TestCase):
             self.assertIn("$TargetPid", script)
             self.assertIn("-LiteralPath", script)
             self.assertIn("Start-Process", script)
+            self.assertIn("-WindowStyle Normal", script)
+            self.assertIn("'--wait-instance'", script)
             self.assertIn("ZapretManager_last_update.log", script)
             cmd = bk.build_self_update_command(
                 stage_ok / "apply_update.ps1", payload_dir, tmp_p / "app", 12345, stage_ok

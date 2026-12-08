@@ -1705,7 +1705,9 @@ class MainWindow(QMainWindow):
         try:
             import ctypes
 
-            ctypes.windll.user32.SetForegroundWindow(int(self.winId()))
+            hwnd = int(self.winId())
+            ctypes.windll.user32.ShowWindow(hwnd, 9)
+            ctypes.windll.user32.SetForegroundWindow(hwnd)
         except Exception:
             pass
 
@@ -2717,12 +2719,15 @@ class MainWindow(QMainWindow):
         if ans != QMessageBox.StandardButton.Yes:
             return
 
+        orig_upd_btn_text = self.btn_update_app.text()
+        self.btn_update_app.setText("Скачивание...")
         self.btn_update_app.setEnabled(False)
         self.lbl_upd_result.setText(f"Скачивание ZapretManager v{rel.remote_version}...")
         self.log(f"Запуск автообновления ZapretManager до v{rel.remote_version}...")
 
         def _done(res: tuple[bool, bool, str]) -> None:
             ok, should_quit, msg = res
+            self.btn_update_app.setText(orig_upd_btn_text)
             self.btn_update_app.setEnabled(True)
             self.lbl_upd_result.setText(msg)
             self.log(msg)
@@ -2819,12 +2824,15 @@ class MainWindow(QMainWindow):
         if ans != QMessageBox.StandardButton.Yes:
             return
 
+        orig_zap_btn_text = self.btn_update_zapret.text()
+        self.btn_update_zapret.setText("Обновление...")
         self.btn_update_zapret.setEnabled(False)
         self.lbl_upd_result.setText(f"Скачивание и установка Zapret {rel.remote_version}...")
         self.log(f"Запуск автообновления Zapret до {rel.remote_version}...")
 
         def _done(res: tuple[bool, str]) -> None:
             ok, msg = res
+            self.btn_update_zapret.setText(orig_zap_btn_text)
             self.btn_update_zapret.setEnabled(True)
             self.lbl_upd_result.setText(msg)
             self.log(msg)

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import sys
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
 from .single_instance import SingleInstanceGuard
@@ -35,6 +35,8 @@ def main() -> int:
     guard.start_listener(bridge.wake_requested.emit)
 
     win.show()
+    if not win.cfg.start_minimized:
+        QTimer.singleShot(150, win._restore_from_tray)
     try:
         return app.exec()
     finally:

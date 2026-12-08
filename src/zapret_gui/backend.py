@@ -169,7 +169,7 @@ try {
     }
 
     Write-UpdLog "Files replaced in $AppDir, launching ZapretManager.exe..."
-    Start-Process -FilePath $targetExe -ArgumentList '--wait-instance' -WorkingDirectory $AppDir | Out-Null
+    Start-Process -FilePath $targetExe -ArgumentList '--wait-instance' -WorkingDirectory $AppDir -WindowStyle Normal | Out-Null
     Write-UpdLog "SUCCESS"
 } catch {
     Write-UpdLog "FAILED: $($_.Exception.Message)"
