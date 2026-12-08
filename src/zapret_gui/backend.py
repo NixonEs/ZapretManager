@@ -722,6 +722,54 @@ def _is_file_readable(path: Path) -> bool:
         return False
 
 
+def _is_system_service_dir(zdir: str) -> bool:
+    if not zdir or not zdir.strip():
+        return False
+    try:
+        resolved = os.path.normcase(os.path.abspath(str(Path(zdir).resolve())))
+    except OSError:
+        return False
+    sys_roots: list[Path] = [SAFE_SYSTEM_ZAPRET_DIR.parent]
+    for env_key in ("ProgramFiles", "ProgramFiles(x86)"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            sys_roots.append(Path(val))
+    for root in sys_roots:
+        try:
+            root_norm = os.path.normcase(os.path.abspath(str(root.resolve())))
+        except OSError:
+            continue
+        if resolved == root_norm or resolved.startswith(root_norm + os.sep):
+            return True
+    return False
+
+
+def restore_inherited_directory_acl(zdir: str) -> tuple[bool, str]:
+    base = Path(zdir)
+    if not base.is_dir():
+        return False, f"Папка Zapret не найдена: {zdir}"
+    targets = [p for p in (base / "bin", base / "lua") if p.is_dir()]
+    if not targets:
+        return False, "Не найдены каталоги службы (bin/lua)."
+    errors: list[str] = []
+    for target in targets:
+        rc1, out1, err1 = _run_cmd(
+            ["icacls.exe", str(target), "/inheritance:e", "/T", "/C", "/Q"],
+            timeout=20,
+            encoding="oem",
+        )
+        rc2, out2, err2 = _run_cmd(
+            ["icacls.exe", str(target), "/reset", "/T", "/C", "/Q"],
+            timeout=20,
+            encoding="oem",
+        )
+        if rc1 != 0 and rc2 != 0:
+            errors.append(f"{target.name}: {err2 or out2 or err1 or out1 or f'код {rc2}'}")
+    if errors:
+        return False, "Ошибка восстановления прав NTFS: " + "; ".join(errors)
+    return True, "Восстановлены обычные наследуемые права NTFS на bin\\ и lua\\."
+
+
 def repair_broken_service_file_acls(zdir: str) -> tuple[bool, str]:
     if not zdir or not is_admin():
         return False, ""
@@ -745,7 +793,9 @@ def repair_broken_service_file_acls(zdir: str) -> tuple[bool, str]:
             probes.append(first_lua)
 
     if any(not _is_file_readable(p) for p in probes):
-        return harden_service_directory_acl(zdir, whole_dir=False)
+        if _is_system_service_dir(zdir):
+            return harden_service_directory_acl(zdir, whole_dir=False)
+        return restore_inherited_directory_acl(zdir)
     return False, ""
 
 
@@ -889,7 +939,11 @@ def install_service(zdir: str, bat_name: str) -> tuple[bool, str]:
     except Exception as exc:
         return False, str(exc)
 
-    acl_ok, acl_msg = harden_service_directory_acl(zdir, whole_dir=False)
+    if _is_system_service_dir(zdir):
+        acl_ok, acl_msg = harden_service_directory_acl(zdir, whole_dir=False)
+    else:
+        repair_broken_service_file_acls(zdir)
+        acl_ok, acl_msg = True, ""
     enable_tcp_timestamps()
 
     bin_exe = str(Path(zdir) / "bin" / "winws2.exe")
@@ -1542,16 +1596,27 @@ def run_diagnostics(zdir: str) -> list[DiagnosticItem]:
         )
     )
 
-    acl_risky, acl_detail = check_service_acl_risky(zdir)
-    items.append(
-        DiagnosticItem(
-            key="service_acl",
-            title="Защита прав папки службы (ACL)",
-            status="warn" if acl_risky else "ok",
-            detail=acl_detail,
-            fix_action="harden_acl" if acl_risky else None,
+    if _is_system_service_dir(zdir):
+        acl_risky, acl_detail = check_service_acl_risky(zdir)
+        items.append(
+            DiagnosticItem(
+                key="service_acl",
+                title="Защита прав папки службы (ACL)",
+                status="warn" if acl_risky else "ok",
+                detail=acl_detail,
+                fix_action="harden_acl" if acl_risky else None,
+            )
         )
-    )
+    else:
+        items.append(
+            DiagnosticItem(
+                key="service_acl",
+                title="Защита прав папки службы (ACL)",
+                status="ok",
+                detail="Портативная папка: сохранены обычные права для свободного удаления в Проводнике",
+                fix_action=None,
+            )
+        )
 
     return items
 

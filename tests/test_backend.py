@@ -356,7 +356,7 @@ class TestBackend(unittest.TestCase):
                 self.assertEqual(Path(cfg_mod.detect_tg_proxy_exe()).resolve(), bundled_exe.resolve())
 
     def test_v120_benchmark_helpers_and_sanitized_report(self) -> None:
-        self.assertEqual(APP_VERSION, "2.0.5")
+        self.assertEqual(APP_VERSION, "2.0.6")
 
         quick = bk.select_benchmark_strategies(ZDIR, full=False)
         full = bk.select_benchmark_strategies(ZDIR, full=True)
@@ -383,7 +383,7 @@ class TestBackend(unittest.TestCase):
             diag_items=[bk.DiagnosticItem("bfe", "BFE", "ok", "Running")],
             test_results=[bk.ConnectivityResult("YouTube", "https://www.youtube.com", "200", 0.5, True, "Доступен")],
         )
-        self.assertIn("ZapretManager v2.0.5 Report", report)
+        self.assertIn("ZapretManager v2.0.6 Report", report)
         self.assertIn("TG WS Proxy:", report)
         self.assertIn("YouTube: HTTP 200", report)
         self.assertNotIn(str(Path.home()), report)
@@ -667,12 +667,26 @@ class TestBackend(unittest.TestCase):
                 self.assertFalse(repaired_no)
                 hard_mock.assert_not_called()
 
+            self.assertFalse(bk._is_system_service_dir(str(t_zap)))
+            self.assertFalse(bk._is_system_service_dir(r"C:\Users\Test\Downloads\ZapretManager\zapret"))
+            self.assertTrue(bk._is_system_service_dir(str(cfg_mod.SAFE_SYSTEM_ZAPRET_DIR)))
+
             with mock.patch.object(bk, "is_admin", return_value=True), mock.patch.object(
                 bk, "_is_file_readable", return_value=False
-            ), mock.patch.object(bk, "harden_service_directory_acl", return_value=(True, "fixed")) as hard_mock:
+            ), mock.patch.object(bk, "restore_inherited_directory_acl", return_value=(True, "restored")) as rest_mock:
                 repaired_yes, rep_msg = bk.repair_broken_service_file_acls(str(t_zap))
                 self.assertTrue(repaired_yes)
-                self.assertEqual(rep_msg, "fixed")
+                self.assertEqual(rep_msg, "restored")
+                rest_mock.assert_called_once_with(str(t_zap))
+
+            with mock.patch.object(bk, "is_admin", return_value=True), mock.patch.object(
+                bk, "_is_system_service_dir", return_value=True
+            ), mock.patch.object(bk, "_is_file_readable", return_value=False), mock.patch.object(
+                bk, "harden_service_directory_acl", return_value=(True, "fixed")
+            ) as hard_mock:
+                repaired_sys, sys_msg = bk.repair_broken_service_file_acls(str(t_zap))
+                self.assertTrue(repaired_sys)
+                self.assertEqual(sys_msg, "fixed")
                 hard_mock.assert_called_once_with(str(t_zap), whole_dir=False)
 
     def test_v130_config_ui_state_persistence(self) -> None:
