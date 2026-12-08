@@ -434,6 +434,24 @@ def list_strategies(zdir: str) -> list[str]:
     return sorted(bats, key=_natural_sort_key)
 
 
+DEFAULT_STRATEGY_PREFERENCE: tuple[str, ...] = (
+    "general (FAKE TLS AUTO ALT3).bat",
+    "general (FAKE TLS AUTO ALT4).bat",
+    "general (FAKE TLS AUTO ALT2).bat",
+    "general.bat",
+)
+
+
+def pick_default_strategy(strategies: list[str]) -> str:
+    if not strategies:
+        return ""
+    avail = set(strategies)
+    for pref in DEFAULT_STRATEGY_PREFERENCE:
+        if pref in avail:
+            return pref
+    return strategies[0]
+
+
 def validate_port_range(spec: str) -> Optional[str]:
     cleaned = spec.replace(" ", "").strip()
     if not cleaned:

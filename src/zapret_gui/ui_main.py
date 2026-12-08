@@ -2126,7 +2126,11 @@ class MainWindow(QMainWindow):
         cur_sel = self.combo_strategy.currentText()
         self.combo_strategy.clear()
         self.combo_strategy.addItems(strategies)
-        target_bat = f"{st.active_strategy}.bat" if st.active_strategy else cur_sel
+        target_bat = (
+            f"{st.active_strategy}.bat"
+            if st.active_strategy
+            else (cur_sel if cur_sel in strategies else bk.pick_default_strategy(strategies))
+        )
         if target_bat in strategies:
             self.combo_strategy.setCurrentText(target_bat)
 
@@ -2175,7 +2179,27 @@ class MainWindow(QMainWindow):
     def _on_hero_orb_clicked(self) -> None:
         state = bk.query_service_state("zapret")
         if state == "NOT_INSTALLED":
-            self._on_install_service()
+            chosen = self.combo_strategy.currentText().strip() or bk.pick_default_strategy(
+                bk.list_strategies(self.cfg.zapret_dir)
+            )
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle("Первая настройка Zapret")
+            box.setText(
+                "Служба zapret ещё не установлена.\n\n"
+                f"Подобрать оптимальную стратегию для вашего провайдера автоматически (~25–35 сек) "
+                f"или сразу установить «{chosen or 'выбранную'}»?"
+            )
+            btn_auto = box.addButton("Подобрать автоматически (рекомендуется)", QMessageBox.ButtonRole.AcceptRole)
+            btn_now = box.addButton("Установить сразу", QMessageBox.ButtonRole.ActionRole)
+            box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(btn_auto)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == btn_auto:
+                self._on_auto_strategy()
+            elif clicked == btn_now:
+                self._on_install_service()
         else:
             self._on_pause_resume_service()
 

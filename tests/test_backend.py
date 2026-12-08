@@ -47,6 +47,10 @@ class TestBackend(unittest.TestCase):
         self.assertEqual(len(strategies), 24)
         self.assertIn("general.bat", strategies)
         self.assertIn("general (FAKE TLS AUTO ALT3).bat", strategies)
+        self.assertEqual(bk.pick_default_strategy(strategies), "general (FAKE TLS AUTO ALT3).bat")
+        self.assertEqual(bk.pick_default_strategy(["custom.bat", "general.bat"]), "general.bat")
+        self.assertEqual(bk.pick_default_strategy(["custom.bat", "other.bat"]), "custom.bat")
+        self.assertEqual(bk.pick_default_strategy([]), "")
         for bat in strategies:
             args = bk.parse_strategy_bat(ZDIR, bat)
             self.assertTrue(args.startswith("--chdir "), f"{bat} missing --chdir")
@@ -352,7 +356,7 @@ class TestBackend(unittest.TestCase):
                 self.assertEqual(Path(cfg_mod.detect_tg_proxy_exe()).resolve(), bundled_exe.resolve())
 
     def test_v120_benchmark_helpers_and_sanitized_report(self) -> None:
-        self.assertEqual(APP_VERSION, "2.0.3")
+        self.assertEqual(APP_VERSION, "2.0.4")
 
         quick = bk.select_benchmark_strategies(ZDIR, full=False)
         full = bk.select_benchmark_strategies(ZDIR, full=True)
@@ -379,7 +383,7 @@ class TestBackend(unittest.TestCase):
             diag_items=[bk.DiagnosticItem("bfe", "BFE", "ok", "Running")],
             test_results=[bk.ConnectivityResult("YouTube", "https://www.youtube.com", "200", 0.5, True, "Доступен")],
         )
-        self.assertIn("ZapretManager v2.0.3 Report", report)
+        self.assertIn("ZapretManager v2.0.4 Report", report)
         self.assertIn("TG WS Proxy:", report)
         self.assertIn("YouTube: HTTP 200", report)
         self.assertNotIn(str(Path.home()), report)
