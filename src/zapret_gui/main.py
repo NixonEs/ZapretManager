@@ -1,14 +1,25 @@
 from __future__ import annotations
 
 import sys
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import QApplication
 
+from .single_instance import SingleInstanceGuard
 from .theme import ZapretStyle
 from .ui_main import MainWindow
 
 
+class _WakeBridge(QObject):
+    wake_requested = Signal()
+
+
 def main() -> int:
+    wait_flag = "--wait-instance" in sys.argv
+    guard = SingleInstanceGuard()
+    if not guard.acquire(wait_sec=5.0 if wait_flag else 0.0):
+        guard.notify_existing()
+        return 0
+
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
@@ -18,8 +29,16 @@ def main() -> int:
     app.setQuitOnLastWindowClosed(False)
 
     win = MainWindow()
+    win._instance_guard = guard  # type: ignore[attr-defined]
+    bridge = _WakeBridge(app)
+    bridge.wake_requested.connect(win._restore_from_tray)
+    guard.start_listener(bridge.wake_requested.emit)
+
     win.show()
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        guard.release()
 
 
 if __name__ == "__main__":

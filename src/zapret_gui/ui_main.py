@@ -1695,15 +1695,31 @@ class MainWindow(QMainWindow):
             self._restore_from_tray()
 
     def _restore_from_tray(self) -> None:
+        self.setWindowState(
+            (self.windowState() & ~Qt.WindowState.WindowMinimized) | Qt.WindowState.WindowActive
+        )
+        self.show()
         self.showNormal()
-        self.activateWindow()
         self.raise_()
+        self.activateWindow()
+        try:
+            import ctypes
+
+            ctypes.windll.user32.SetForegroundWindow(int(self.winId()))
+        except Exception:
+            pass
 
     def _quit_app(self) -> None:
         self._save_ui_state()
         self._force_quit = True
         self._timer.stop()
         self.tray.hide()
+        guard = getattr(self, "_instance_guard", None)
+        if guard is not None:
+            try:
+                guard.release()
+            except Exception:
+                pass
         QApplication.quit()
 
     def closeEvent(self, event: QCloseEvent) -> None:

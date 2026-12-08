@@ -169,7 +169,7 @@ try {
     }
 
     Write-UpdLog "Files replaced in $AppDir, launching ZapretManager.exe..."
-    Start-Process -FilePath $targetExe -WorkingDirectory $AppDir | Out-Null
+    Start-Process -FilePath $targetExe -ArgumentList '--wait-instance' -WorkingDirectory $AppDir | Out-Null
     Write-UpdLog "SUCCESS"
 } catch {
     Write-UpdLog "FAILED: $($_.Exception.Message)"
@@ -346,7 +346,7 @@ def relaunch_as_admin(script_path: Optional[str] = None) -> bool:
             None,
             "runas",
             str(exe_path),
-            "",
+            "--wait-instance",
             str(exe_path.parent),
             1,
         )
@@ -356,7 +356,7 @@ def relaunch_as_admin(script_path: Optional[str] = None) -> bool:
     pythonw = python_exe.with_name("pythonw.exe")
     exe = str(pythonw if pythonw.exists() else python_exe)
     target = script_path or str(Path(__file__).resolve().parents[2] / "run_gui.pyw")
-    params = f'"{target}"'
+    params = f'"{target}" --wait-instance'
     rc = ctypes.windll.shell32.ShellExecuteW(
         None,
         "runas",

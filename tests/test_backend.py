@@ -356,7 +356,7 @@ class TestBackend(unittest.TestCase):
                 self.assertEqual(Path(cfg_mod.detect_tg_proxy_exe()).resolve(), bundled_exe.resolve())
 
     def test_v120_benchmark_helpers_and_sanitized_report(self) -> None:
-        self.assertEqual(APP_VERSION, "2.0.6")
+        self.assertEqual(APP_VERSION, "2.0.7")
 
         quick = bk.select_benchmark_strategies(ZDIR, full=False)
         full = bk.select_benchmark_strategies(ZDIR, full=True)
@@ -383,7 +383,7 @@ class TestBackend(unittest.TestCase):
             diag_items=[bk.DiagnosticItem("bfe", "BFE", "ok", "Running")],
             test_results=[bk.ConnectivityResult("YouTube", "https://www.youtube.com", "200", 0.5, True, "Доступен")],
         )
-        self.assertIn("ZapretManager v2.0.6 Report", report)
+        self.assertIn("ZapretManager v2.0.7 Report", report)
         self.assertIn("TG WS Proxy:", report)
         self.assertIn("YouTube: HTTP 200", report)
         self.assertNotIn(str(Path.home()), report)
@@ -720,6 +720,44 @@ class TestBackend(unittest.TestCase):
             self.assertEqual(clamped.window_width, 960)
             self.assertEqual(clamped.window_height, 640)
             self.assertEqual(clamped.last_tab, 5)
+
+    def test_v207_single_instance_guard(self) -> None:
+        import json as _json
+        import socket as _socket
+        import threading as _threading
+        from zapret_gui.single_instance import SingleInstanceGuard
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "inst.json"
+            mtx_name = rf"Local\ZapretManager_Test_{os.getpid()}_{id(self)}"
+            first = SingleInstanceGuard(mutex_name=mtx_name, state_file=state_file)
+            second = SingleInstanceGuard(mutex_name=mtx_name, state_file=state_file)
+
+            woke = _threading.Event()
+            try:
+                self.assertTrue(first.acquire())
+                self.assertTrue(first.start_listener(woke.set))
+                self.assertTrue(state_file.is_file())
+                self.assertFalse(second.acquire())
+
+                # Wrong token must NOT wake
+                info = _json.loads(state_file.read_text(encoding="utf-8"))
+                with _socket.create_connection(("127.0.0.1", int(info["port"])), timeout=1.0) as conn:
+                    conn.sendall(b"WAKE wrongtoken\n")
+                self.assertFalse(woke.wait(0.2))
+
+                # Valid notify wakes first instance
+                self.assertTrue(second.notify_existing(retries=2, delay=0.05))
+                self.assertTrue(woke.wait(1.0))
+
+                # Release allows second instance to acquire
+                first.release()
+                self.assertFalse(state_file.is_file())
+                self.assertTrue(second.acquire())
+                second.release()
+            finally:
+                first.release()
+                second.release()
 
 
 if __name__ == "__main__":

@@ -39,6 +39,7 @@ LEGACY_ZIPS = (
     DIST_DIR / "ZapretManager-v2.0.3-portable.zip",
     DIST_DIR / "ZapretManager-v2.0.4-portable.zip",
     DIST_DIR / "ZapretManager-v2.0.5-portable.zip",
+    DIST_DIR / "ZapretManager-v2.0.6-portable.zip",
 )
 ALLOWED_TEMPLATE_LINES = {
     "list-exclude-user.txt": {
