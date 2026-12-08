@@ -113,24 +113,69 @@ SELF_UPDATE_PS1_SCRIPT = """param(
     [Parameter(Mandatory=$true)][string]$StageDir
 )
 $ErrorActionPreference = 'Stop'
-for ($i = 0; $i -lt 40; $i++) {
+$logFile = Join-Path $env:TEMP 'ZapretManager_last_update.log'
+function Write-UpdLog([string]$Msg) {
+    $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+    Add-Content -LiteralPath $logFile -Value "[$ts] $Msg" -Encoding UTF8 -ErrorAction SilentlyContinue
+}
+
+Set-Content -LiteralPath $logFile -Value "Starting update PID=$TargetPid -> $AppDir" -Encoding UTF8 -ErrorAction SilentlyContinue
+for ($i = 0; $i -lt 60; $i++) {
     if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { break }
     Start-Sleep -Milliseconds 500
 }
+Start-Sleep -Milliseconds 600
+
 try {
     $targetInternal = Join-Path $AppDir '_internal'
+    $bakInternal = Join-Path $AppDir '_internal.upd_bak'
     $srcInternal = Join-Path $PayloadDir '_internal'
-    if (Test-Path -LiteralPath $targetInternal) {
-        Remove-Item -LiteralPath $targetInternal -Recurse -Force
-    }
-    Copy-Item -LiteralPath $srcInternal -Destination $targetInternal -Recurse -Force
-    Copy-Item -LiteralPath (Join-Path $PayloadDir 'ZapretManager.exe') -Destination (Join-Path $AppDir 'ZapretManager.exe') -Force
+    $targetExe = Join-Path $AppDir 'ZapretManager.exe'
+    $srcExe = Join-Path $PayloadDir 'ZapretManager.exe'
     $srcReadme = Join-Path $PayloadDir 'README.txt'
-    if (Test-Path -LiteralPath $srcReadme) {
-        Copy-Item -LiteralPath $srcReadme -Destination (Join-Path $AppDir 'README.txt') -Force
+    $targetReadme = Join-Path $AppDir 'README.txt'
+
+    $applied = $false
+    $lastErr = $null
+    for ($attempt = 1; $attempt -le 10; $attempt++) {
+        try {
+            if (Test-Path -LiteralPath $bakInternal) {
+                Remove-Item -LiteralPath $bakInternal -Recurse -Force
+            }
+            if (Test-Path -LiteralPath $targetInternal) {
+                Move-Item -LiteralPath $targetInternal -Destination $bakInternal -Force
+            }
+            Copy-Item -LiteralPath $srcInternal -Destination $targetInternal -Recurse -Force
+            Copy-Item -LiteralPath $srcExe -Destination $targetExe -Force
+            if (Test-Path -LiteralPath $srcReadme) {
+                Copy-Item -LiteralPath $srcReadme -Destination $targetReadme -Force
+            }
+            if (Test-Path -LiteralPath $bakInternal) {
+                Remove-Item -LiteralPath $bakInternal -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            $applied = $true
+            break
+        } catch {
+            $lastErr = $_
+            Write-UpdLog "Attempt $attempt failed: $($_.Exception.Message)"
+            if (-not (Test-Path -LiteralPath $targetInternal) -and (Test-Path -LiteralPath $bakInternal)) {
+                Move-Item -LiteralPath $bakInternal -Destination $targetInternal -Force -ErrorAction SilentlyContinue
+            }
+            Start-Sleep -Milliseconds 500
+        }
     }
-    Start-Process -FilePath (Join-Path $AppDir 'ZapretManager.exe') -WorkingDirectory $AppDir | Out-Null
+    if (-not $applied) {
+        throw $lastErr
+    }
+
+    Write-UpdLog "Files replaced in $AppDir, launching ZapretManager.exe..."
+    Start-Process -FilePath $targetExe -WorkingDirectory $AppDir | Out-Null
+    Write-UpdLog "SUCCESS"
+} catch {
+    Write-UpdLog "FAILED: $($_.Exception.Message)"
+    throw
 } finally {
+    Set-Location -LiteralPath $env:TEMP -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $StageDir) {
         Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -2636,8 +2681,11 @@ def download_and_launch_app_update(rel: AppReleaseInfo) -> tuple[bool, bool, str
     try:
         subprocess.Popen(
             build_self_update_command(script_path, payload_dir, app_dir, pid, staging_root),
-            cwd=str(staging_root),
-            creationflags=CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+            cwd=str(Path(tempfile.gettempdir())),
+            creationflags=CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             close_fds=True,
         )
     except Exception as exc:

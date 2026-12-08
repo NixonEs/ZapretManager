@@ -356,7 +356,7 @@ class TestBackend(unittest.TestCase):
                 self.assertEqual(Path(cfg_mod.detect_tg_proxy_exe()).resolve(), bundled_exe.resolve())
 
     def test_v120_benchmark_helpers_and_sanitized_report(self) -> None:
-        self.assertEqual(APP_VERSION, "2.0.4")
+        self.assertEqual(APP_VERSION, "2.0.5")
 
         quick = bk.select_benchmark_strategies(ZDIR, full=False)
         full = bk.select_benchmark_strategies(ZDIR, full=True)
@@ -383,7 +383,7 @@ class TestBackend(unittest.TestCase):
             diag_items=[bk.DiagnosticItem("bfe", "BFE", "ok", "Running")],
             test_results=[bk.ConnectivityResult("YouTube", "https://www.youtube.com", "200", 0.5, True, "Доступен")],
         )
-        self.assertIn("ZapretManager v2.0.4 Report", report)
+        self.assertIn("ZapretManager v2.0.5 Report", report)
         self.assertIn("TG WS Proxy:", report)
         self.assertIn("YouTube: HTTP 200", report)
         self.assertNotIn(str(Path.home()), report)
@@ -433,6 +433,8 @@ class TestBackend(unittest.TestCase):
             script = bk.generate_self_update_script()
             self.assertIn("$TargetPid", script)
             self.assertIn("-LiteralPath", script)
+            self.assertIn("Start-Process", script)
+            self.assertIn("ZapretManager_last_update.log", script)
             cmd = bk.build_self_update_command(
                 stage_ok / "apply_update.ps1", payload_dir, tmp_p / "app", 12345, stage_ok
             )
@@ -529,6 +531,33 @@ class TestBackend(unittest.TestCase):
             self.assertFalse(restart_bad_sha)
             self.assertIn("SHA-256", msg_bad_sha)
             popen_mock.assert_not_called()
+
+        # 4b. Valid self-update launches powershell.exe WITHOUT DETACHED_PROCESS and cwd == TEMP
+        import io as _io
+
+        good_buf = _io.BytesIO()
+        with zipfile.ZipFile(good_buf, "w") as zf:
+            zf.writestr("ZapretManager/ZapretManager.exe", b"MZ" + b"\x00" * 1200)
+            zf.writestr("ZapretManager/_internal/base.pyd", b"pyd")
+            zf.writestr("ZapretManager/README.txt", "ok")
+        good_zip_bytes = good_buf.getvalue()
+        good_sums = f"{hashlib.sha256(good_zip_bytes).hexdigest()}  ZapretManager-v2.1.0-portable.zip\n".encode("utf-8")
+        with tempfile.TemporaryDirectory() as tmp_app_dir, mock.patch.object(
+            bk.sys, "frozen", True, create=True
+        ), mock.patch.object(bk, "get_app_dir", return_value=Path(tmp_app_dir)), mock.patch.object(
+            bk, "_http_get_bytes", side_effect=[good_sums, good_zip_bytes]
+        ), mock.patch.object(bk.subprocess, "Popen") as popen_mock:
+            ok_launch, restart_launch, _ = bk.download_and_launch_app_update(rel_bad_sha)
+            self.assertTrue(ok_launch)
+            self.assertTrue(restart_launch)
+            popen_mock.assert_called_once()
+            popen_kw = popen_mock.call_args.kwargs
+            flags = popen_kw.get("creationflags", 0)
+            self.assertEqual(flags & bk.DETACHED_PROCESS, 0)
+            self.assertNotEqual(flags & bk.CREATE_NO_WINDOW, 0)
+            self.assertEqual(Path(popen_kw["cwd"]).resolve(), Path(tempfile.gettempdir()).resolve())
+            stage_created = Path(popen_mock.call_args[0][0][-1])
+            shutil.rmtree(stage_created, ignore_errors=True)
 
         # 5. Injection-free parameterized PowerShell self-updater
         hostile_dir = Path(r"C:\Temp\a & calc.exe %TEMP% [1] 'quote'")

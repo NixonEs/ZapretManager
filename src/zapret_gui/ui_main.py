@@ -1702,6 +1702,7 @@ class MainWindow(QMainWindow):
     def _quit_app(self) -> None:
         self._save_ui_state()
         self._force_quit = True
+        self._timer.stop()
         self.tray.hide()
         QApplication.quit()
 
