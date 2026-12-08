@@ -352,7 +352,7 @@ class TestBackend(unittest.TestCase):
                 self.assertEqual(Path(cfg_mod.detect_tg_proxy_exe()).resolve(), bundled_exe.resolve())
 
     def test_v120_benchmark_helpers_and_sanitized_report(self) -> None:
-        self.assertEqual(APP_VERSION, "2.0.1")
+        self.assertEqual(APP_VERSION, "2.0.2")
 
         quick = bk.select_benchmark_strategies(ZDIR, full=False)
         full = bk.select_benchmark_strategies(ZDIR, full=True)
@@ -379,7 +379,7 @@ class TestBackend(unittest.TestCase):
             diag_items=[bk.DiagnosticItem("bfe", "BFE", "ok", "Running")],
             test_results=[bk.ConnectivityResult("YouTube", "https://www.youtube.com", "200", 0.5, True, "Доступен")],
         )
-        self.assertIn("ZapretManager v2.0.1 Report", report)
+        self.assertIn("ZapretManager v2.0.2 Report", report)
         self.assertIn("TG WS Proxy:", report)
         self.assertIn("YouTube: HTTP 200", report)
         self.assertNotIn(str(Path.home()), report)
@@ -571,22 +571,40 @@ class TestBackend(unittest.TestCase):
         self.assertTrue(tg.is_non_loopback_host("0.0.0.0"))
         self.assertFalse(tg.is_non_loopback_host("127.0.0.1"))
 
-        # 9. ACL hardening invocation with universal SIDs
+        # 9. ACL hardening invocation with universal SIDs (2-step without /T on step 1)
         with tempfile.TemporaryDirectory() as tmp:
             t_zap = Path(tmp)
             (t_zap / "bin").mkdir()
+            (t_zap / "bin" / "winws2.exe").write_bytes(b"MZ")
             (t_zap / "lua").mkdir()
+            (t_zap / "lua" / "test.lua").write_text("-- lua\n", encoding="utf-8")
             with mock.patch.object(bk, "is_admin", return_value=True), mock.patch.object(
                 bk, "_run_cmd", return_value=(0, "ok", "")
             ) as run_mock:
                 ok_acl, _ = bk.harden_service_directory_acl(str(t_zap), whole_dir=False)
                 self.assertTrue(ok_acl)
-                self.assertEqual(run_mock.call_count, 2)
-                icacls_args = run_mock.call_args_list[0][0][0]
-                self.assertEqual(icacls_args[0].lower(), "icacls.exe")
-                self.assertIn("*S-1-5-18:(OI)(CI)F", icacls_args)
-                self.assertIn("*S-1-5-32-544:(OI)(CI)F", icacls_args)
-                self.assertIn("*S-1-5-32-545:(OI)(CI)RX", icacls_args)
+                self.assertEqual(run_mock.call_count, 4)
+                step1_bin = run_mock.call_args_list[0][0][0]
+                self.assertEqual(step1_bin[0].lower(), "icacls.exe")
+                self.assertIn("*S-1-5-18:(OI)(CI)F", step1_bin)
+                self.assertIn("*S-1-5-32-544:(OI)(CI)F", step1_bin)
+                self.assertIn("*S-1-5-32-545:(OI)(CI)RX", step1_bin)
+                self.assertNotIn("/T", step1_bin)
+
+                step2_bin = run_mock.call_args_list[1][0][0]
+                self.assertEqual(step2_bin[0].lower(), "icacls.exe")
+                self.assertTrue(step2_bin[1].endswith("*"))
+                self.assertIn("/reset", step2_bin)
+                self.assertIn("/T", step2_bin)
+                self.assertIn("/C", step2_bin)
+                self.assertIn("/Q", step2_bin)
+
+        err_hint = bk._format_service_start_error(
+            "Служба создана, но не запустилась",
+            "[SC] StartService: Ошибка: 5: Отказано в доступе.",
+        )
+        self.assertIn("Ошибка 5", err_hint)
+        self.assertIn("антивирусом", err_hint)
 
     def test_v130_config_ui_state_persistence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

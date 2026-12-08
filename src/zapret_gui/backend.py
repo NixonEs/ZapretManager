@@ -650,6 +650,20 @@ def enable_tcp_timestamps() -> tuple[bool, str]:
     return False, err2 or out2 or "Не удалось включить TCP timestamps (нужны права администратора)"
 
 
+def _format_service_start_error(prefix: str, raw_err: str) -> str:
+    msg = f"{prefix}: {raw_err}"
+    low = (raw_err or "").lower()
+    if any(
+        tok in low
+        for tok in (" 5:", "ошибка: 5", "failed 5", "отказано в доступе", "access is denied")
+    ):
+        msg += (
+            "\nПодсказка: Ошибка 5 (Отказано в доступе) обычно вызвана антивирусом/Защитником Windows "
+            "(добавьте папку zapret в исключения) или правами NTFS на bin\\winws2.exe."
+        )
+    return msg
+
+
 def harden_service_directory_acl(zdir: str, whole_dir: bool = False) -> tuple[bool, str]:
     if not is_admin():
         return False, "Для ограничения прав NTFS нужны права администратора."
@@ -663,6 +677,7 @@ def harden_service_directory_acl(zdir: str, whole_dir: bool = False) -> tuple[bo
 
     errors: list[str] = []
     for target in targets:
+        # Step 1: set directory ACL WITHOUT /T so file DACLs are never wiped by (OI)(CI)-only grants.
         rc, out, err = _run_cmd(
             [
                 "icacls.exe",
@@ -674,14 +689,58 @@ def harden_service_directory_acl(zdir: str, whole_dir: bool = False) -> tuple[bo
                 "*S-1-5-32-544:(OI)(CI)F",
                 "/grant:r",
                 "*S-1-5-32-545:(OI)(CI)RX",
-                "/T",
-                "/C",
             ],
             timeout=20,
             encoding="oem",
         )
         if rc != 0:
             errors.append(f"{target.name}: {err or out or f'код {rc}'}")
+            continue
+
+        # Step 2: propagate clean inheritance to children (also repairs folders broken by v2.0.1).
+        try:
+            has_children = any(target.iterdir())
+        except OSError:
+            has_children = False
+        if has_children:
+            glob_target = str(target / "*")
+            rc_rst, out_rst, err_rst = _run_cmd(
+                ["icacls.exe", glob_target, "/reset", "/T", "/C", "/Q"],
+                timeout=20,
+                encoding="oem",
+            )
+            if rc_rst != 0:
+                _run_cmd(
+                    [
+                        "icacls.exe",
+                        glob_target,
+                        "/grant:r",
+                        "*S-1-5-18:F",
+                        "/grant:r",
+                        "*S-1-5-32-544:F",
+                        "/grant:r",
+                        "*S-1-5-32-545:RX",
+                        "/T",
+                        "/C",
+                        "/Q",
+                    ],
+                    timeout=20,
+                    encoding="oem",
+                )
+                rc_rst2, out_rst2, err_rst2 = _run_cmd(
+                    ["icacls.exe", glob_target, "/reset", "/T", "/C", "/Q"],
+                    timeout=20,
+                    encoding="oem",
+                )
+                if rc_rst2 != 0:
+                    errors.append(
+                        f"{target.name} (reset): {err_rst2 or out_rst2 or err_rst or out_rst or f'код {rc_rst2}'}"
+                    )
+
+    winws_exe = base / "bin" / "winws2.exe"
+    if winws_exe.is_file() and not os.access(winws_exe, os.R_OK):
+        _run_cmd(["icacls.exe", str(base / "bin"), "/reset", "/T", "/C", "/Q"], timeout=20, encoding="oem")
+        errors.append("bin\\winws2.exe оказался недоступен для чтения; права сброшены к наследуемым.")
 
     if errors:
         return False, "Ошибка защиты прав NTFS: " + "; ".join(errors)
@@ -737,8 +796,8 @@ def install_service(zdir: str, bat_name: str) -> tuple[bool, str]:
     bin_exe = str(Path(zdir) / "bin" / "winws2.exe")
     full_bin_path = f'"{bin_exe}" {raw_args}'
 
-    _run_cmd(["net", "stop", "zapret"], timeout=15)
-    _run_cmd(["sc.exe", "delete", "zapret"], timeout=10)
+    _run_cmd(["net", "stop", "zapret"], timeout=15, encoding="oem")
+    _run_cmd(["sc.exe", "delete", "zapret"], timeout=10, encoding="oem")
     time.sleep(0.4)
 
     rc, out, err = _run_cmd(
@@ -754,15 +813,16 @@ def install_service(zdir: str, bat_name: str) -> tuple[bool, str]:
             "auto",
         ],
         timeout=15,
+        encoding="oem",
     )
     if rc != 0:
         return False, f"Ошибка создания службы zapret: {err or out}"
 
-    _run_cmd(["sc.exe", "description", "zapret", "Zapret DPI bypass software"], timeout=10)
+    _run_cmd(["sc.exe", "description", "zapret", "Zapret DPI bypass software"], timeout=10, encoding="oem")
 
-    rc_start, out_start, err_start = _run_cmd(["sc.exe", "start", "zapret"], timeout=15)
+    rc_start, out_start, err_start = _run_cmd(["sc.exe", "start", "zapret"], timeout=15, encoding="oem")
     if rc_start != 0:
-        return False, f"Служба создана, но не запустилась: {err_start or out_start}"
+        return False, _format_service_start_error("Служба создана, но не запустилась", err_start or out_start)
 
     stem = Path(bat_name).stem
     try:
@@ -787,16 +847,16 @@ def restart_service() -> tuple[bool, str]:
         return False, "Служба zapret не установлена. Выберите стратегию и нажмите «Установить / Переустановить службу»."
 
     if state in ("RUNNING", "START_PENDING", "PAUSED"):
-        _run_cmd(["net", "stop", "zapret"], timeout=15)
+        _run_cmd(["net", "stop", "zapret"], timeout=15, encoding="oem")
         for _ in range(20):
             if query_service_state("zapret") in ("STOPPED", "NOT_INSTALLED"):
                 break
             time.sleep(0.25)
 
-    rc, out, err = _run_cmd(["sc.exe", "start", "zapret"], timeout=15)
+    rc, out, err = _run_cmd(["sc.exe", "start", "zapret"], timeout=15, encoding="oem")
     if rc == 0:
         return True, "Служба zapret перезапущена."
-    return False, f"Не удалось запустить службу zapret: {err or out}"
+    return False, _format_service_start_error("Не удалось запустить службу zapret", err or out)
 
 
 def pause_service() -> tuple[bool, str]:
@@ -834,7 +894,7 @@ def resume_service() -> tuple[bool, str]:
                 break
             time.sleep(0.25)
         return True, "Служба zapret возобновлена."
-    return False, f"Не удалось возобновить службу zapret: {err or out}"
+    return False, _format_service_start_error("Не удалось возобновить службу zapret", err or out)
 
 
 def remove_service() -> tuple[bool, str]:
@@ -843,19 +903,19 @@ def remove_service() -> tuple[bool, str]:
 
     logs: list[str] = []
     if query_service_state("zapret") != "NOT_INSTALLED":
-        _run_cmd(["net", "stop", "zapret"], timeout=15)
-        rc, out, err = _run_cmd(["sc.exe", "delete", "zapret"], timeout=10)
+        _run_cmd(["net", "stop", "zapret"], timeout=15, encoding="oem")
+        rc, out, err = _run_cmd(["sc.exe", "delete", "zapret"], timeout=10, encoding="oem")
         logs.append("Служба zapret удалена" if rc == 0 else f"zapret: {err or out}")
     else:
         logs.append("Служба zapret не была установлена")
 
     for pname in ("winws.exe", "winws2.exe"):
-        _run_cmd(["taskkill.exe", "/IM", pname, "/F"], timeout=8)
+        _run_cmd(["taskkill.exe", "/IM", pname, "/F"], timeout=8, encoding="oem")
 
     for drv in ("WinDivert", "WinDivert14"):
         if query_service_state(drv) != "NOT_INSTALLED":
-            _run_cmd(["net", "stop", drv], timeout=12)
-            _run_cmd(["sc.exe", "delete", drv], timeout=10)
+            _run_cmd(["net", "stop", drv], timeout=12, encoding="oem")
+            _run_cmd(["sc.exe", "delete", drv], timeout=10, encoding="oem")
             logs.append(f"Драйвер {drv} остановлен и удалён")
 
     return True, "; ".join(logs)
@@ -1381,12 +1441,12 @@ def remove_conflicting_services(names: list[str]) -> tuple[bool, str]:
         return False, "Нужны права администратора."
     done = []
     for name in names:
-        _run_cmd(["net", "stop", name], timeout=10)
-        rc, _, _ = _run_cmd(["sc.exe", "delete", name], timeout=10)
+        _run_cmd(["net", "stop", name], timeout=10, encoding="oem")
+        rc, _, _ = _run_cmd(["sc.exe", "delete", name], timeout=10, encoding="oem")
         done.append(f"{name}: {'удалена' if rc == 0 else 'ошибка'}")
     for drv in ("WinDivert", "WinDivert14"):
-        _run_cmd(["net", "stop", drv], timeout=10)
-        _run_cmd(["sc.exe", "delete", drv], timeout=10)
+        _run_cmd(["net", "stop", drv], timeout=10, encoding="oem")
+        _run_cmd(["sc.exe", "delete", drv], timeout=10, encoding="oem")
     return True, "; ".join(done)
 
 
@@ -1404,7 +1464,7 @@ def clear_discord_cache() -> tuple[bool, str]:
         if not os.path.isdir(base_dir):
             continue
         found_any = True
-        _run_cmd(["taskkill.exe", "/IM", proc_name, "/F"], timeout=8)
+        _run_cmd(["taskkill.exe", "/IM", proc_name, "/F"], timeout=8, encoding="oem")
         for sub in ("Cache", "Code Cache", "GPUCache"):
             target = os.path.join(base_dir, sub)
             if os.path.isdir(target):
