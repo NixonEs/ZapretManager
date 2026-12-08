@@ -1505,6 +1505,15 @@ class MainWindow(QMainWindow):
         self.btn_fix_conflicts.hide()
         self.btn_fix_conflicts.clicked.connect(self._on_fix_conflicts)
         diag_card.root.addWidget(self.btn_fix_conflicts)
+
+        self.btn_fix_acl = QPushButton("Защитить права папки службы (ACL)")
+        self.btn_fix_acl.setObjectName("WarnBtn")
+        self.btn_fix_acl.setToolTip(
+            "Ограничить запись в каталоги bin\\ и lua\\ только для SYSTEM и Администраторов."
+        )
+        self.btn_fix_acl.hide()
+        self.btn_fix_acl.clicked.connect(self._on_fix_acl)
+        diag_card.root.addWidget(self.btn_fix_acl)
         lay.addWidget(diag_card)
 
         # Tests Card
@@ -2474,6 +2483,7 @@ class MainWindow(QMainWindow):
             self._last_diag_items = items
             self.diag_table.setRowCount(len(items))
             conflicts: list[str] = []
+            has_acl_fix = False
             for row, it in enumerate(items):
                 self.diag_table.setItem(row, 0, QTableWidgetItem(it.title))
                 st_lbl = {"ok": "OK", "warn": "Внимание", "error": "Проблема"}.get(it.status, it.status)
@@ -2484,6 +2494,8 @@ class MainWindow(QMainWindow):
                 self.diag_table.setItem(row, 2, QTableWidgetItem(it.detail))
                 if it.fix_action == "remove_conflicts":
                     conflicts = it.fix_data
+                elif it.fix_action == "harden_acl":
+                    has_acl_fix = True
 
             self.diag_box.set_empty(len(items) == 0)
             self._found_conflicts = conflicts
@@ -2492,6 +2504,10 @@ class MainWindow(QMainWindow):
                 self.btn_fix_conflicts.show()
             else:
                 self.btn_fix_conflicts.hide()
+            if has_acl_fix:
+                self.btn_fix_acl.show()
+            else:
+                self.btn_fix_acl.hide()
             self.log("Диагностика завершена.")
 
         self._run_async(
@@ -2517,6 +2533,14 @@ class MainWindow(QMainWindow):
         if not names:
             return
         ok, msg = bk.remove_conflicting_services(names)
+        self.log(msg)
+        self.show_toast(msg, "ok" if ok else "warn")
+        self._on_run_diagnostics()
+
+    def _on_fix_acl(self) -> None:
+        if not self._ensure_admin_ui():
+            return
+        ok, msg = bk.harden_service_directory_acl(self.cfg.zapret_dir, whole_dir=False)
         self.log(msg)
         self.show_toast(msg, "ok" if ok else "warn")
         self._on_run_diagnostics()
@@ -2888,6 +2912,19 @@ class MainWindow(QMainWindow):
 
     def _on_tg_save_config(self, and_restart: bool) -> None:
         form = self._collect_tg_form()
+        host_val = str(form.get("host", "")).strip()
+        if tg.is_non_loopback_host(host_val):
+            ans = QMessageBox.warning(
+                self,
+                "Внешний адрес TG WS Proxy",
+                f"Вы указали внешний адрес прокси ({host_val}).\n"
+                "Прокси станет доступен из локальной сети — рекомендуется 127.0.0.1.\n\n"
+                "Всё равно сохранить?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
         ok, msg = tg.save_tg_config(form)
         self.log(msg)
         if not ok:
@@ -2913,7 +2950,7 @@ class MainWindow(QMainWindow):
         tcfg = tg.load_tg_config()
         url = tg.build_tg_proxy_url(tcfg)
         QApplication.clipboard().setText(url)
-        self.log(f"Ссылка прокси скопирована в буфер обмена: {url}")
+        self.log("Ссылка tg://proxy скопирована в буфер обмена (secret скрыт).")
         self.show_toast("Ссылка tg://proxy скопирована в буфер обмена.", "ok")
 
     def _on_tg_open_logfile(self) -> None:

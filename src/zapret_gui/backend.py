@@ -3,6 +3,8 @@ from __future__ import annotations
 import ctypes
 import glob
 import hashlib
+import hmac
+import ipaddress
 import json
 import os
 import platform
@@ -14,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import winreg
@@ -71,6 +74,110 @@ GITHUB_HOSTS_URL = (
 APP_GITHUB_API_LATEST = "https://api.github.com/repos/NixonEs/ZapretManager/releases/latest"
 APP_GITHUB_RELEASE_URL = "https://github.com/NixonEs/ZapretManager/releases/tag/"
 
+TRUSTED_DOWNLOAD_HOSTS = frozenset(
+    {
+        "github.com",
+        "api.github.com",
+        "raw.githubusercontent.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    }
+)
+TRUSTED_RELEASE_PAGE_HOSTS = frozenset({"github.com"})
+PROTECTED_HOSTS_SUFFIXES = (
+    "github.com",
+    "githubusercontent.com",
+    "microsoft.com",
+    "windowsupdate.com",
+    "windows.com",
+    "google.com",
+    "gosuslugi.ru",
+    "nalog.gov.ru",
+    "sberbank.ru",
+    "tbank.ru",
+    "tinkoff.ru",
+    "vtb.ru",
+    "alfabank.ru",
+    "raiffeisen.ru",
+    "gazprombank.ru",
+    "cbr.ru",
+)
+_HOST_LABEL_RE = re.compile(
+    r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$"
+)
+
+SELF_UPDATE_PS1_SCRIPT = """param(
+    [Parameter(Mandatory=$true)][int]$TargetPid,
+    [Parameter(Mandatory=$true)][string]$PayloadDir,
+    [Parameter(Mandatory=$true)][string]$AppDir,
+    [Parameter(Mandatory=$true)][string]$StageDir
+)
+$ErrorActionPreference = 'Stop'
+for ($i = 0; $i -lt 40; $i++) {
+    if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 500
+}
+try {
+    $targetInternal = Join-Path $AppDir '_internal'
+    $srcInternal = Join-Path $PayloadDir '_internal'
+    if (Test-Path -LiteralPath $targetInternal) {
+        Remove-Item -LiteralPath $targetInternal -Recurse -Force
+    }
+    Copy-Item -LiteralPath $srcInternal -Destination $targetInternal -Recurse -Force
+    Copy-Item -LiteralPath (Join-Path $PayloadDir 'ZapretManager.exe') -Destination (Join-Path $AppDir 'ZapretManager.exe') -Force
+    $srcReadme = Join-Path $PayloadDir 'README.txt'
+    if (Test-Path -LiteralPath $srcReadme) {
+        Copy-Item -LiteralPath $srcReadme -Destination (Join-Path $AppDir 'README.txt') -Force
+    }
+    Start-Process -FilePath (Join-Path $AppDir 'ZapretManager.exe') -WorkingDirectory $AppDir | Out-Null
+} finally {
+    if (Test-Path -LiteralPath $StageDir) {
+        Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+"""
+
+
+def _is_trusted_https_url(url: str, allowed_hosts: frozenset[str]) -> bool:
+    if not url or not isinstance(url, str):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+    except Exception:
+        return False
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    return parsed.hostname.lower() in allowed_hosts
+
+
+def is_trusted_download_url(url: str) -> bool:
+    return _is_trusted_https_url(url, TRUSTED_DOWNLOAD_HOSTS)
+
+
+def is_trusted_release_url(url: str) -> bool:
+    return _is_trusted_https_url(url, TRUSTED_RELEASE_PAGE_HOSTS)
+
+
+class _TrustedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        if not is_trusted_download_url(target):
+            raise urllib.error.URLError(f"Отклонён ненадёжный редирект: {target}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _safe_child_path(base_dir: Path, filename: str) -> Path:
+    name = (filename or "").strip()
+    if not name or "/" in name or "\\" in name or ".." in name or ":" in name or "\x00" in name:
+        raise ValueError(f"Небезопасное имя файла: {filename}")
+    base_resolved = base_dir.resolve()
+    cand = (base_resolved / name).resolve()
+    if cand.parent != base_resolved:
+        raise ValueError(f"Путь выходит за пределы каталога: {filename}")
+    return cand
+
 
 @dataclass
 class AppReleaseInfo:
@@ -79,6 +186,8 @@ class AppReleaseInfo:
     update_available: bool
     release_url: str
     zip_url: str
+    sha256_url: str = ""
+    zip_name: str = ""
     release_notes: str = ""
     error: str = ""
 
@@ -460,7 +569,9 @@ def get_youtube_ws_args(zdir: str) -> tuple[str, str, str]:
 
 
 def parse_strategy_bat(zdir: str, bat_name: str) -> str:
-    bat_path = Path(zdir) / bat_name
+    if not str(bat_name or "").lower().endswith(".bat"):
+        raise ValueError(f"Ожидался .bat-файл стратегии: {bat_name}")
+    bat_path = _safe_child_path(Path(zdir), bat_name)
     if not bat_path.is_file():
         raise FileNotFoundError(f"Файл стратегии не найден: {bat_path}")
 
@@ -539,6 +650,76 @@ def enable_tcp_timestamps() -> tuple[bool, str]:
     return False, err2 or out2 or "Не удалось включить TCP timestamps (нужны права администратора)"
 
 
+def harden_service_directory_acl(zdir: str, whole_dir: bool = False) -> tuple[bool, str]:
+    if not is_admin():
+        return False, "Для ограничения прав NTFS нужны права администратора."
+    base = Path(zdir)
+    if not base.is_dir():
+        return False, f"Папка Zapret не найдена: {zdir}"
+
+    targets = [base] if whole_dir else [p for p in (base / "bin", base / "lua") if p.is_dir()]
+    if not targets:
+        return False, "Не найдены каталоги службы (bin/lua) для защиты прав."
+
+    errors: list[str] = []
+    for target in targets:
+        rc, out, err = _run_cmd(
+            [
+                "icacls.exe",
+                str(target),
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)F",
+                "/grant:r",
+                "*S-1-5-32-544:(OI)(CI)F",
+                "/grant:r",
+                "*S-1-5-32-545:(OI)(CI)RX",
+                "/T",
+                "/C",
+            ],
+            timeout=20,
+            encoding="oem",
+        )
+        if rc != 0:
+            errors.append(f"{target.name}: {err or out or f'код {rc}'}")
+
+    if errors:
+        return False, "Ошибка защиты прав NTFS: " + "; ".join(errors)
+    return True, f"Права NTFS защищены (запись только у SYSTEM и Администраторов) для {len(targets)} кат."
+
+
+def check_service_acl_risky(zdir: str) -> tuple[bool, str]:
+    bin_dir = Path(zdir) / "bin"
+    if not bin_dir.is_dir():
+        return False, "Каталог bin\\ не найден"
+    rc, out, _ = _run_cmd(["icacls.exe", str(bin_dir)], timeout=8, encoding="oem")
+    if rc != 0 or not out:
+        return False, "Не удалось проверить права ACL каталога bin\\"
+
+    user_principals = (
+        "builtin\\users:",
+        "builtin\\пользователи:",
+        "everyone:",
+        "все:",
+        "authenticated users:",
+        "прошедшие проверку:",
+        "s-1-5-32-545:",
+        "s-1-1-0:",
+        "s-1-5-11:",
+    )
+    for raw_line in out.splitlines():
+        low = raw_line.strip().lower()
+        if not low:
+            continue
+        if any(up in low for up in user_principals):
+            if re.search(r"\((?:[^)]*,)?(?:f|m|w|wd|ad|wea|wa)(?:,[^)]*)?\)", low):
+                return (
+                    True,
+                    "Обычные пользователи имеют право записи в bin\\ — рекомендуется ограничить права ACL для защиты службы SYSTEM.",
+                )
+    return False, "Права доступа к bin\\ защищены (запись только у SYSTEM и Администраторов)"
+
+
 def install_service(zdir: str, bat_name: str) -> tuple[bool, str]:
     if not is_admin():
         return False, "Для установки службы нужны права администратора."
@@ -550,6 +731,7 @@ def install_service(zdir: str, bat_name: str) -> tuple[bool, str]:
     except Exception as exc:
         return False, str(exc)
 
+    acl_ok, acl_msg = harden_service_directory_acl(zdir, whole_dir=False)
     enable_tcp_timestamps()
 
     bin_exe = str(Path(zdir) / "bin" / "winws2.exe")
@@ -592,7 +774,8 @@ def install_service(zdir: str, bat_name: str) -> tuple[bool, str]:
     except Exception as exc:
         return True, f"Служба запущена ({stem}), но не удалось записать имя стратегии в реестр: {exc}"
 
-    return True, f"Служба zapret установлена и запущена со стратегией «{stem}»."
+    acl_note = "" if acl_ok else f" Предупреждение ACL: {acl_msg}"
+    return True, f"Служба zapret установлена и запущена со стратегией «{stem}».{acl_note}"
 
 
 def restart_service() -> tuple[bool, str]:
@@ -768,7 +951,10 @@ def get_active_fakes(zdir: str) -> ActiveFakesInfo:
 
 def replace_active_fake(zdir: str, kind: str, source_stem: str) -> tuple[bool, str]:
     bin_dir = Path(zdir) / "bin"
-    src = bin_dir / f"{source_stem}.bin"
+    try:
+        src = _safe_child_path(bin_dir, f"{source_stem}.bin")
+    except ValueError as exc:
+        return False, str(exc)
     if not src.is_file():
         return False, f"Файл фейка не найден: {src.name}"
 
@@ -784,14 +970,22 @@ def replace_active_fake(zdir: str, kind: str, source_stem: str) -> tuple[bool, s
 
 
 def read_list_file(zdir: str, filename: str) -> str:
-    p = Path(zdir) / "lists" / filename
+    try:
+        p = _safe_child_path(Path(zdir) / "lists", filename)
+    except ValueError:
+        return ""
     if not p.is_file():
         return ""
     return p.read_text(encoding="utf-8", errors="ignore")
 
 
 def write_list_file(zdir: str, filename: str, content: str) -> tuple[bool, str]:
-    p = Path(zdir) / "lists" / filename
+    if not str(filename or "").lower().endswith(".txt"):
+        return False, f"Недопустимое расширение файла списка: {filename}"
+    try:
+        p = _safe_child_path(Path(zdir) / "lists", filename)
+    except ValueError as exc:
+        return False, str(exc)
     p.parent.mkdir(parents=True, exist_ok=True)
     normalized = content.replace("\r\n", "\n").strip()
 
@@ -1168,6 +1362,17 @@ def run_diagnostics(zdir: str) -> list[DiagnosticItem]:
         )
     )
 
+    acl_risky, acl_detail = check_service_acl_risky(zdir)
+    items.append(
+        DiagnosticItem(
+            key="service_acl",
+            title="Защита прав папки службы (ACL)",
+            status="warn" if acl_risky else "ok",
+            detail=acl_detail,
+            fix_action="harden_acl" if acl_risky else None,
+        )
+    )
+
     return items
 
 
@@ -1217,20 +1422,32 @@ def _http_get_bytes(
     url: str,
     timeout: int = 12,
     extra_headers: Optional[dict[str, str]] = None,
+    require_trusted_host: bool = True,
 ) -> bytes:
+    if require_trusted_host and not is_trusted_download_url(url):
+        raise ValueError(f"Загрузка разрешена только с доверенных HTTPS-доменов GitHub: {url}")
+
     headers = {"Cache-Control": "no-cache", "User-Agent": "Zapret2Manager"}
     if extra_headers:
         headers.update(extra_headers)
+
+    handlers: list[Any] = [_TrustedRedirectHandler()] if require_trusted_host else []
     try:
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        opener = urllib.request.build_opener(*handlers)
+        with opener.open(req, timeout=timeout) as resp:
             return resp.read()
+    except urllib.error.URLError as exc:
+        if "ненадёжный редирект" in str(exc):
+            raise
     except Exception:
-        # Build a fresh Request because urlopen mutates proxy state on failure
-        req_direct = urllib.request.Request(url, headers=headers)
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(req_direct, timeout=timeout) as resp:
-            return resp.read()
+        pass
+
+    # Build a fresh Request because opener state may vary on proxy failures
+    req_direct = urllib.request.Request(url, headers=headers)
+    direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), *handlers)
+    with direct_opener.open(req_direct, timeout=timeout) as resp:
+        return resp.read()
 
 
 def parse_version_key(ver: str) -> tuple[tuple[int, int, str], ...]:
@@ -1299,12 +1516,14 @@ def get_latest_release_info(zdir: str) -> ReleaseInfo:
         if tag:
             if is_newer_version(tag, remote_ver):
                 remote_ver = tag
-            rel_url = str(data.get("html_url") or rel_url)
+            cand_rel_url = str(data.get("html_url") or "")
+            if is_trusted_release_url(cand_rel_url):
+                rel_url = cand_rel_url
             notes = str(data.get("body") or "")[:1500]
             for asset in data.get("assets", []):
                 name = str(asset.get("name") or "").lower()
                 dl = str(asset.get("browser_download_url") or "")
-                if name.endswith(".zip") and dl:
+                if name.endswith(".zip") and is_trusted_download_url(dl):
                     zip_url = dl
                     break
     except Exception:
@@ -1487,10 +1706,12 @@ def download_and_update_zapret(
 ) -> tuple[bool, str]:
     if not release.zip_url:
         return False, "Не указана ссылка на ZIP-архив релиза."
+    if not is_trusted_download_url(release.zip_url):
+        return False, "Отклонена ссылка на ZIP-архив с недоверенного домена."
     if status_cb:
         status_cb(f"Скачивание релиза {release.remote_version}...")
     try:
-        payload = _http_get_bytes(release.zip_url, timeout=60)
+        payload = _http_get_bytes(release.zip_url, timeout=60, require_trusted_host=True)
     except Exception as exc:
         return False, f"Не удалось скачать архив обновления: {exc}"
 
@@ -1534,48 +1755,110 @@ def update_ipset_list(zdir: str) -> tuple[bool, str]:
         return False, f"Не удалось скачать ipset-service.txt: {exc}"
 
 
+def validate_hosts_lines(raw_text: str) -> tuple[list[str], list[str]]:
+    valid: list[str] = []
+    rejected: list[str] = []
+    for raw_line in raw_text.splitlines():
+        line_no_comment = raw_line.split("#", 1)[0].strip()
+        if not line_no_comment:
+            continue
+        tokens = line_no_comment.split()
+        if len(tokens) < 2:
+            rejected.append(line_no_comment)
+            continue
+
+        ip_tok, host_toks = tokens[0], tokens[1:]
+        try:
+            ip_obj = ipaddress.ip_address(ip_tok)
+        except ValueError:
+            rejected.append(line_no_comment)
+            continue
+        if (
+            ip_obj.is_unspecified
+            or ip_obj.is_multicast
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_reserved
+        ):
+            rejected.append(line_no_comment)
+            continue
+
+        hosts_ok = True
+        norm_hosts: list[str] = []
+        for h in host_toks:
+            hl = h.strip().lower().rstrip(".")
+            if not hl or not _HOST_LABEL_RE.fullmatch(hl):
+                hosts_ok = False
+                break
+            if any(hl == suf or hl.endswith("." + suf) for suf in PROTECTED_HOSTS_SUFFIXES):
+                hosts_ok = False
+                break
+            norm_hosts.append(hl)
+
+        if not hosts_ok or not norm_hosts:
+            rejected.append(line_no_comment)
+            continue
+        valid.append(f"{ip_obj} {' '.join(norm_hosts)}")
+    return valid, rejected
+
+
 def check_hosts_status() -> tuple[bool, str, str]:
     hosts_path = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "drivers" / "etc" / "hosts"
     try:
         remote_txt = _http_get_bytes(
             f"{GITHUB_HOSTS_URL}?t={int(time.time())}",
             timeout=10,
+            require_trusted_host=True,
         ).decode("utf-8", errors="ignore")
     except Exception as exc:
         return False, f"Не удалось загрузить эталонный файл hosts с GitHub: {exc}", ""
 
-    remote_lines = [l.strip() for l in remote_txt.splitlines() if l.strip()]
-    if not remote_lines:
-        return False, "Эталонный hosts пуст.", ""
+    valid_lines, rejected_lines = validate_hosts_lines(remote_txt)
+    if not valid_lines:
+        return False, "Эталонный hosts пуст или не содержит допустимых безопасных записей.", ""
 
     local_txt = hosts_path.read_text(encoding="utf-8", errors="ignore") if hosts_path.is_file() else ""
-    first_ok = remote_lines[0] in local_txt
-    last_ok = remote_lines[-1] in local_txt
-    if first_ok and last_ok:
-        return True, "Системный файл hosts актуален (записи из репозитория присутствуют).", remote_txt
-    missing = [l for l in remote_lines if l not in local_txt and not l.startswith("#")]
-    return True, f"Файл hosts устарел или неполный (отсутствует строк: {len(missing)}).", remote_txt
+    existing = {
+        " ".join(l.split("#", 1)[0].split()).lower()
+        for l in local_txt.splitlines()
+        if l.split("#", 1)[0].strip()
+    }
+    missing = [l for l in valid_lines if l.lower() not in existing]
+    if not missing:
+        note = f" (отфильтровано небезопасных: {len(rejected_lines)})" if rejected_lines else ""
+        return True, f"Системный файл hosts актуален (записи из репозитория присутствуют){note}.", remote_txt
+    note = f", отфильтровано небезопасных: {len(rejected_lines)}" if rejected_lines else ""
+    return True, f"Файл hosts устарел или неполный (отсутствует строк: {len(missing)}{note}).", remote_txt
 
 
 def apply_hosts_missing_lines(remote_txt: str) -> tuple[bool, str]:
     if not is_admin():
         return False, "Для изменения системного файла hosts нужны права администратора."
+    valid_lines, rejected_lines = validate_hosts_lines(remote_txt)
+    if not valid_lines:
+        return False, "Не найдено ни одной валидной и безопасной записи hosts для добавления."
+
     hosts_path = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "drivers" / "etc" / "hosts"
     backup_path = hosts_path.with_name("hosts.zapret-backup")
     local_txt = hosts_path.read_text(encoding="utf-8", errors="ignore") if hosts_path.is_file() else ""
     shutil.copy2(hosts_path, backup_path)
 
-    existing = set(l.strip() for l in local_txt.splitlines() if l.strip())
-    to_add = [l.strip() for l in remote_txt.splitlines() if l.strip() and l.strip() not in existing]
+    existing = {
+        " ".join(l.split("#", 1)[0].split()).lower()
+        for l in local_txt.splitlines()
+        if l.split("#", 1)[0].strip()
+    }
+    to_add = [l for l in valid_lines if l.lower() not in existing]
     if not to_add:
-        return True, "Все записи уже присутствуют в hosts."
+        return True, "Все допустимые записи уже присутствуют в hosts."
 
     addition = "\n# Added by Zapret 2.0 Manager\n" + "\n".join(to_add) + "\n"
     with hosts_path.open("a", encoding="utf-8") as f:
         if local_txt and not local_txt.endswith("\n"):
             f.write("\n")
         f.write(addition)
-    return True, f"Добавлено {len(to_add)} записей в hosts (резервная копия: hosts.zapret-backup)."
+    rej_note = f" Отклонено небезопасных строк: {len(rejected_lines)}." if rejected_lines else ""
+    return True, f"Добавлено {len(to_add)} записей в hosts (резервная копия: hosts.zapret-backup).{rej_note}"
 
 
 def run_quick_connectivity_test(zdir: str) -> list[ConnectivityResult]:
@@ -1691,7 +1974,10 @@ def copy_zapret_to_safe_dir(
         shutil.copytree(src, dst, dirs_exist_ok=True)
         for uname, raw in preserved.items():
             (dst / "lists" / uname).write_bytes(raw)
-        return True, str(dst.resolve()), f"Zapret 2.0.0 скопирован в безопасную папку: {dst}"
+        resolved_dst = dst.resolve()
+        if is_admin() and resolved_dst == SAFE_SYSTEM_ZAPRET_DIR.resolve():
+            harden_service_directory_acl(str(resolved_dst), whole_dir=True)
+        return True, str(resolved_dst), f"Zapret 2.0.0 скопирован в безопасную папку: {dst}"
     except Exception as exc:
         return False, str(dst), f"Не удалось скопировать Zapret в {dst}: {exc}"
 
@@ -2004,25 +2290,68 @@ def build_diagnostic_report(
 
 
 # ------------------------------------------------------------------ App Self-Auto-Update
+def parse_sha256sums(text: str, target_filename: str) -> Optional[str]:
+    target_low = Path(target_filename).name.lower() if target_filename else ""
+    stripped_lines = [l.strip() for l in text.splitlines() if l.strip() and not l.strip().startswith("#")]
+    for line in stripped_lines:
+        m = re.fullmatch(r"([0-9a-fA-F]{64})\s+\*?(.+)", line)
+        if m:
+            digest = m.group(1).lower()
+            fname = Path(m.group(2).strip()).name.lower()
+            if not target_low or fname == target_low:
+                return digest
+    if len(stripped_lines) == 1 and re.fullmatch(r"[0-9a-fA-F]{64}", stripped_lines[0]):
+        return stripped_lines[0].lower()
+    return None
+
+
+def verify_sha256_bytes(payload: bytes, expected_hex: str) -> bool:
+    clean = expected_hex.strip().lower()
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", clean):
+        return False
+    actual = hashlib.sha256(payload).hexdigest().lower()
+    return hmac.compare_digest(actual, clean)
+
+
 def parse_app_release_payload(data: dict[str, Any], local_version: str = APP_VERSION) -> AppReleaseInfo:
     tag = str(data.get("tag_name") or "").strip()
     remote_ver = tag.lstrip("vV")
-    rel_url = str(data.get("html_url") or (f"{APP_GITHUB_RELEASE_URL}{tag}" if tag else APP_GITHUB_RELEASE_URL))
+    default_rel_url = f"{APP_GITHUB_RELEASE_URL}{tag}" if tag else APP_GITHUB_RELEASE_URL
+    cand_rel_url = str(data.get("html_url") or "")
+    rel_url = cand_rel_url if is_trusted_release_url(cand_rel_url) else default_rel_url
     notes = str(data.get("body") or "").strip()[:400]
 
     zip_url = ""
-    fallback_zip = ""
+    zip_name = ""
+    fallback_zip_url = ""
+    fallback_zip_name = ""
+    sha_urls: dict[str, str] = {}
+
     for asset in data.get("assets", []):
-        name = str(asset.get("name") or "").lower()
-        dl = str(asset.get("browser_download_url") or "")
-        if name.endswith(".zip") and dl:
-            if "zapretmanager" in name:
+        orig_name = str(asset.get("name") or "").strip()
+        name = orig_name.lower()
+        dl = str(asset.get("browser_download_url") or "").strip()
+        if not dl or not is_trusted_download_url(dl):
+            continue
+        if name.endswith(".zip"):
+            if "zapretmanager" in name and not zip_url:
                 zip_url = dl
-                break
-            if not fallback_zip:
-                fallback_zip = dl
+                zip_name = orig_name
+            elif not fallback_zip_url:
+                fallback_zip_url = dl
+                fallback_zip_name = orig_name
+        elif name == "sha256sums.txt" or name.endswith(".sha256") or name.endswith(".sha256.txt"):
+            sha_urls[name] = dl
+
     if not zip_url:
-        zip_url = fallback_zip
+        zip_url = fallback_zip_url
+        zip_name = fallback_zip_name
+
+    sha256_url = ""
+    if zip_name:
+        sha256_url = sha_urls.get(f"{zip_name.lower()}.sha256") or sha_urls.get(f"{zip_name.lower()}.sha256.txt", "")
+    if not sha256_url:
+        sha256_url = sha_urls.get("sha256sums.txt") or next(iter(sha_urls.values()), "")
 
     if not remote_ver:
         return AppReleaseInfo(
@@ -2031,6 +2360,8 @@ def parse_app_release_payload(data: dict[str, Any], local_version: str = APP_VER
             update_available=False,
             release_url=rel_url,
             zip_url=zip_url,
+            sha256_url=sha256_url,
+            zip_name=zip_name,
             release_notes=notes,
             error="Не удалось прочитать тег версии ZapretManager на GitHub.",
         )
@@ -2041,6 +2372,8 @@ def parse_app_release_payload(data: dict[str, Any], local_version: str = APP_VER
         update_available=is_newer_version(remote_ver, local_version),
         release_url=rel_url,
         zip_url=zip_url,
+        sha256_url=sha256_url,
+        zip_name=zip_name,
         release_notes=notes,
     )
 
@@ -2051,6 +2384,7 @@ def get_latest_app_release() -> AppReleaseInfo:
             APP_GITHUB_API_LATEST,
             timeout=8,
             extra_headers={"Accept": "application/vnd.github+json"},
+            require_trusted_host=True,
         )
         data = json.loads(raw.decode("utf-8", errors="ignore"))
         if not isinstance(data, dict):
@@ -2082,37 +2416,33 @@ def stage_app_update_zip(zip_path: Path, staging_root: Path) -> tuple[bool, Opti
     return False, None, "В архиве обновления не найдены ZapretManager.exe и _internal."
 
 
-def generate_self_update_script(
+def generate_self_update_script() -> str:
+    return SELF_UPDATE_PS1_SCRIPT
+
+
+def build_self_update_command(
+    script_path: Path,
     payload_dir: Path,
     app_dir: Path,
     current_pid: int,
     staging_root: Path,
-) -> str:
-    payload = str(payload_dir)
-    target = str(app_dir)
-    stage = str(staging_root)
-    return (
-        "@echo off\r\n"
-        "chcp 65001 >nul\r\n"
-        "setlocal enableextensions\r\n"
-        f"set \"PID={int(current_pid)}\"\r\n"
-        f"set \"PAYLOAD={payload}\"\r\n"
-        f"set \"APPDIR={target}\"\r\n"
-        f"set \"STAGE={stage}\"\r\n"
-        "for /L %%i in (1,1,40) do (\r\n"
-        "  tasklist /FI \"PID eq %PID%\" 2>nul | find \"%PID%\" >nul\r\n"
-        "  if errorlevel 1 goto apply_update\r\n"
-        "  ping -n 1 -w 500 127.0.0.1 >nul\r\n"
-        ")\r\n"
-        ":apply_update\r\n"
-        "if exist \"%APPDIR%\\_internal\" rmdir /s /q \"%APPDIR%\\_internal\"\r\n"
-        "xcopy \"%PAYLOAD%\\_internal\" \"%APPDIR%\\_internal\" /E /I /Y /Q >nul\r\n"
-        "copy /Y \"%PAYLOAD%\\ZapretManager.exe\" \"%APPDIR%\\ZapretManager.exe\" >nul\r\n"
-        "if exist \"%PAYLOAD%\\README.txt\" copy /Y \"%PAYLOAD%\\README.txt\" \"%APPDIR%\\README.txt\" >nul\r\n"
-        "start \"\" \"%APPDIR%\\ZapretManager.exe\"\r\n"
-        "if exist \"%STAGE%\" rmdir /s /q \"%STAGE%\"\r\n"
-        "del /f /q \"%~f0\"\r\n"
-    )
+) -> list[str]:
+    return [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        str(script_path),
+        "-TargetPid",
+        str(int(current_pid)),
+        "-PayloadDir",
+        str(payload_dir),
+        "-AppDir",
+        str(app_dir),
+        "-StageDir",
+        str(staging_root),
+    ]
 
 
 def download_and_launch_app_update(rel: AppReleaseInfo) -> tuple[bool, bool, str]:
@@ -2124,44 +2454,63 @@ def download_and_launch_app_update(rel: AppReleaseInfo) -> tuple[bool, bool, str
         )
     if not rel.zip_url:
         return False, False, "В релизе на GitHub не найден ZIP-архив для скачивания."
+    if not is_trusted_download_url(rel.zip_url):
+        return False, False, "Отклонена ссылка на обновление с недоверенного домена."
+    if not rel.sha256_url or not is_trusted_download_url(rel.sha256_url):
+        return (
+            False,
+            False,
+            "В релизе на GitHub отсутствует файл контрольной суммы SHA256SUMS.txt. Скачайте обновление вручную со страницы релиза.",
+        )
 
     pid = os.getpid()
     ver_tag = re.sub(r"[^0-9A-Za-z._-]", "_", rel.remote_version or "latest")
-    staging_root = Path(tempfile.gettempdir()) / f"ZapretManager_update_{ver_tag}_{pid}"
-    if staging_root.exists():
-        shutil.rmtree(staging_root, ignore_errors=True)
-    staging_root.mkdir(parents=True, exist_ok=True)
+    staging_root = Path(tempfile.mkdtemp(prefix=f"ZapretManager_upd_{ver_tag}_"))
     zip_path = staging_root / "release.zip"
 
     try:
-        payload = _http_get_bytes(rel.zip_url, timeout=120)
-        zip_path.write_bytes(payload)
+        sha_raw = _http_get_bytes(rel.sha256_url, timeout=20, require_trusted_host=True).decode("utf-8", errors="ignore")
+        target_name = rel.zip_name or Path(urllib.parse.urlparse(rel.zip_url).path).name
+        expected_sha = parse_sha256sums(sha_raw, target_name)
+        if not expected_sha:
+            shutil.rmtree(staging_root, ignore_errors=True)
+            return False, False, f"В SHA256SUMS.txt не найдена контрольная сумма для {target_name}."
+
+        payload = _http_get_bytes(rel.zip_url, timeout=120, require_trusted_host=True)
     except Exception as exc:
         shutil.rmtree(staging_root, ignore_errors=True)
         return False, False, f"Не удалось скачать обновление ZapretManager: {exc}"
 
+    if len(payload) < 1024 or not payload.startswith(b"PK"):
+        shutil.rmtree(staging_root, ignore_errors=True)
+        return False, False, "Скачанный файл обновления не является корректным ZIP-архивом."
+    if not verify_sha256_bytes(payload, expected_sha):
+        shutil.rmtree(staging_root, ignore_errors=True)
+        return False, False, "Контрольная сумма SHA-256 архива обновления не совпала! Обновление отменено."
+
+    zip_path.write_bytes(payload)
     ok, payload_dir, err = stage_app_update_zip(zip_path, staging_root)
     if not ok or payload_dir is None:
         shutil.rmtree(staging_root, ignore_errors=True)
         return False, False, err or "Некорректный архив обновления ZapretManager."
 
     app_dir = get_app_dir()
-    script_path = Path(tempfile.gettempdir()) / f"zm_apply_update_{pid}.cmd"
-    script_body = generate_self_update_script(payload_dir, app_dir, pid, staging_root)
-    script_path.write_text(script_body, encoding="utf-8")
+    script_path = staging_root / "apply_update.ps1"
+    script_path.write_text(generate_self_update_script(), encoding="utf-8-sig")
 
     try:
         subprocess.Popen(
-            ["cmd.exe", "/c", str(script_path)],
-            cwd=str(Path(tempfile.gettempdir())),
+            build_self_update_command(script_path, payload_dir, app_dir, pid, staging_root),
+            cwd=str(staging_root),
             creationflags=CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
             close_fds=True,
         )
     except Exception as exc:
+        shutil.rmtree(staging_root, ignore_errors=True)
         return False, False, f"Не удалось запустить скрипт обновления: {exc}"
 
     return (
         True,
         True,
-        f"Обновление ZapretManager v{rel.remote_version} скачано. Программа сейчас перезапустится...",
+        f"Обновление ZapretManager v{rel.remote_version} (SHA-256 проверен) скачано. Программа сейчас перезапустится...",
     )

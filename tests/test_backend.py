@@ -352,7 +352,7 @@ class TestBackend(unittest.TestCase):
                 self.assertEqual(Path(cfg_mod.detect_tg_proxy_exe()).resolve(), bundled_exe.resolve())
 
     def test_v120_benchmark_helpers_and_sanitized_report(self) -> None:
-        self.assertEqual(APP_VERSION, "2.0.0")
+        self.assertEqual(APP_VERSION, "2.0.1")
 
         quick = bk.select_benchmark_strategies(ZDIR, full=False)
         full = bk.select_benchmark_strategies(ZDIR, full=True)
@@ -379,7 +379,7 @@ class TestBackend(unittest.TestCase):
             diag_items=[bk.DiagnosticItem("bfe", "BFE", "ok", "Running")],
             test_results=[bk.ConnectivityResult("YouTube", "https://www.youtube.com", "200", 0.5, True, "Доступен")],
         )
-        self.assertIn("ZapretManager v2.0.0 Report", report)
+        self.assertIn("ZapretManager v2.0.1 Report", report)
         self.assertIn("TG WS Proxy:", report)
         self.assertIn("YouTube: HTTP 200", report)
         self.assertNotIn(str(Path.home()), report)
@@ -393,17 +393,23 @@ class TestBackend(unittest.TestCase):
                 "assets": [
                     {
                         "name": "ZapretManager-v2.1.0-portable.zip",
-                        "browser_download_url": "https://example.invalid/ZapretManager-v2.1.0-portable.zip",
-                    }
+                        "browser_download_url": "https://github.com/NixonEs/ZapretManager/releases/download/v2.1.0/ZapretManager-v2.1.0-portable.zip",
+                    },
+                    {
+                        "name": "SHA256SUMS.txt",
+                        "browser_download_url": "https://github.com/NixonEs/ZapretManager/releases/download/v2.1.0/SHA256SUMS.txt",
+                    },
                 ],
             },
-            local_version="2.0.0",
+            local_version="2.0.1",
         )
         self.assertTrue(rel.update_available)
         self.assertEqual(rel.remote_version, "2.1.0")
         self.assertTrue(rel.zip_url.endswith("ZapretManager-v2.1.0-portable.zip"))
+        self.assertTrue(rel.sha256_url.endswith("SHA256SUMS.txt"))
+        self.assertEqual(rel.zip_name, "ZapretManager-v2.1.0-portable.zip")
 
-        rel_same = bk.parse_app_release_payload({"tag_name": "v2.0.0", "assets": []}, local_version="2.0.0")
+        rel_same = bk.parse_app_release_payload({"tag_name": "v2.0.1", "assets": []}, local_version="2.0.1")
         self.assertFalse(rel_same.update_available)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -420,10 +426,14 @@ class TestBackend(unittest.TestCase):
             self.assertIsNotNone(payload_dir)
             self.assertTrue((payload_dir / "ZapretManager.exe").is_file())
 
-            script = bk.generate_self_update_script(payload_dir, tmp_p / "app", 12345, stage_ok)
-            self.assertIn("12345", script)
-            self.assertIn("ZapretManager.exe", script)
-            self.assertIn("_internal", script)
+            script = bk.generate_self_update_script()
+            self.assertIn("$TargetPid", script)
+            self.assertIn("-LiteralPath", script)
+            cmd = bk.build_self_update_command(
+                stage_ok / "apply_update.ps1", payload_dir, tmp_p / "app", 12345, stage_ok
+            )
+            self.assertEqual(cmd[0].lower(), "powershell.exe")
+            self.assertIn("12345", cmd)
 
             bad_zip = tmp_p / "bad.zip"
             with zipfile.ZipFile(bad_zip, "w") as zf:
@@ -436,6 +446,147 @@ class TestBackend(unittest.TestCase):
                 zf.writestr("../escape.txt", "bad")
             ok_slip, _, _ = bk.stage_app_update_zip(slip_zip, tmp_p / "stage_slip")
             self.assertFalse(ok_slip)
+
+    def test_v201_security_hardening(self) -> None:
+        # 1. Trusted HTTPS allowlist
+        self.assertTrue(bk.is_trusted_download_url("https://github.com/Flowseal/zapret-discord-youtube/releases/latest"))
+        self.assertTrue(bk.is_trusted_download_url("https://objects.githubusercontent.com/github-production-release-asset/foo.zip"))
+        self.assertTrue(bk.is_trusted_release_url("https://github.com/NixonEs/ZapretManager/releases/tag/v2.0.1"))
+        for bad_url in (
+            "http://github.com/NixonEs/ZapretManager",
+            "https://example.invalid/evil.zip",
+            "https://github.com.evil.com/payload.zip",
+            "https://user:pass@github.com/NixonEs/ZapretManager",
+            "",
+        ):
+            self.assertFalse(bk.is_trusted_download_url(bad_url), bad_url)
+            self.assertFalse(bk.is_trusted_release_url(bad_url), bad_url)
+
+        # 2. Untrusted release assets are dropped
+        untrusted_rel = bk.parse_app_release_payload(
+            {
+                "tag_name": "v2.1.0",
+                "html_url": "https://evil.example/tag",
+                "assets": [
+                    {"name": "ZapretManager-v2.1.0-portable.zip", "browser_download_url": "https://evil.example/a.zip"},
+                    {"name": "SHA256SUMS.txt", "browser_download_url": "http://github.com/insecure.txt"},
+                ],
+            },
+            local_version="2.0.1",
+        )
+        self.assertEqual(untrusted_rel.zip_url, "")
+        self.assertEqual(untrusted_rel.sha256_url, "")
+        self.assertTrue(untrusted_rel.release_url.startswith("https://github.com/"))
+
+        # 3. SHA256SUMS parsing & verification
+        sample = b"PK\x03\x04" + b"payload-data" * 100
+        import hashlib
+
+        digest = hashlib.sha256(sample).hexdigest()
+        sums_txt = f"{'0' * 64}  other.zip\n{digest.upper()} *ZapretManager-v2.1.0-portable.zip\n"
+        parsed = bk.parse_sha256sums(sums_txt, "ZapretManager-v2.1.0-portable.zip")
+        self.assertEqual(parsed, digest)
+        self.assertTrue(bk.verify_sha256_bytes(sample, parsed or ""))
+        self.assertFalse(bk.verify_sha256_bytes(sample + b"!", parsed or ""))
+        self.assertIsNone(bk.parse_sha256sums(sums_txt, "missing.zip"))
+
+        # 4. Self-update fails closed without SHA256 or on hash mismatch without launching PowerShell
+        rel_no_sha = bk.AppReleaseInfo(
+            local_version="2.0.1",
+            remote_version="2.1.0",
+            update_available=True,
+            release_url="https://github.com/NixonEs/ZapretManager/releases/tag/v2.1.0",
+            zip_url="https://github.com/NixonEs/ZapretManager/releases/download/v2.1.0/ZapretManager-v2.1.0-portable.zip",
+            sha256_url="",
+            zip_name="ZapretManager-v2.1.0-portable.zip",
+        )
+        with mock.patch.object(bk.sys, "frozen", True, create=True), mock.patch.object(bk.subprocess, "Popen") as popen_mock:
+            ok_no_sha, restart_no_sha, msg_no_sha = bk.download_and_launch_app_update(rel_no_sha)
+            self.assertFalse(ok_no_sha)
+            self.assertFalse(restart_no_sha)
+            self.assertIn("SHA256SUMS", msg_no_sha)
+            popen_mock.assert_not_called()
+
+        rel_bad_sha = bk.AppReleaseInfo(
+            local_version="2.0.1",
+            remote_version="2.1.0",
+            update_available=True,
+            release_url="https://github.com/NixonEs/ZapretManager/releases/tag/v2.1.0",
+            zip_url="https://github.com/NixonEs/ZapretManager/releases/download/v2.1.0/ZapretManager-v2.1.0-portable.zip",
+            sha256_url="https://github.com/NixonEs/ZapretManager/releases/download/v2.1.0/SHA256SUMS.txt",
+            zip_name="ZapretManager-v2.1.0-portable.zip",
+        )
+        wrong_sums = f"{'f' * 64}  ZapretManager-v2.1.0-portable.zip\n".encode("utf-8")
+        with mock.patch.object(bk.sys, "frozen", True, create=True), mock.patch.object(
+            bk, "_http_get_bytes", side_effect=[wrong_sums, sample]
+        ), mock.patch.object(bk.subprocess, "Popen") as popen_mock:
+            ok_bad_sha, restart_bad_sha, msg_bad_sha = bk.download_and_launch_app_update(rel_bad_sha)
+            self.assertFalse(ok_bad_sha)
+            self.assertFalse(restart_bad_sha)
+            self.assertIn("SHA-256", msg_bad_sha)
+            popen_mock.assert_not_called()
+
+        # 5. Injection-free parameterized PowerShell self-updater
+        hostile_dir = Path(r"C:\Temp\a & calc.exe %TEMP% [1] 'quote'")
+        ps_body = bk.generate_self_update_script()
+        self.assertNotIn("calc.exe", ps_body)
+        ps_cmd = bk.build_self_update_command(
+            Path("apply.ps1"), hostile_dir / "payload", hostile_dir, 999, hostile_dir / "stage"
+        )
+        self.assertIn(str(hostile_dir), ps_cmd)
+
+        # 6. Strict hosts validation & protected domains denylist
+        valid_h, rej_h = bk.validate_hosts_lines(
+            "# comment\n"
+            "162.159.138.232 discord.media\n"
+            "0.0.0.0 youtube.com\n"
+            "127.0.0.1 api.github.com\n"
+            "185.15.16.17 sberbank.ru\n"
+            "185.15.16.17 gosuslugi.ru\n"
+            "not_an_ip foo.com\n"
+            "192.168.1.1 bad$domain\n"
+        )
+        self.assertEqual(valid_h, ["162.159.138.232 discord.media"])
+        self.assertEqual(len(rej_h), 6)
+
+        # 7. Path traversal guards
+        with self.assertRaises(ValueError):
+            bk.parse_strategy_bat(ZDIR, "..\\service.bat")
+        self.assertEqual(bk.read_list_file(ZDIR, "..\\service.bat"), "")
+        ok_w, _ = bk.write_list_file(ZDIR, "..\\evil.txt", "test")
+        self.assertFalse(ok_w)
+        ok_f, _ = bk.replace_active_fake(ZDIR, "discord", "..\\winws2")
+        self.assertFalse(ok_f)
+
+        # 8. TG WS Proxy secret redaction and host validation
+        sec = "0123456789abcdef0123456789abcdef"
+        with mock.patch.object(tg.os, "startfile", return_value=None):
+            ok_tg, msg_tg = tg.open_in_telegram({"host": "127.0.0.1", "port": 1443, "secret": sec})
+            self.assertTrue(ok_tg)
+            self.assertNotIn(sec, msg_tg)
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_cfg = tg.default_tg_config()
+            bad_cfg["host"] = "127.0.0.1&x=1"
+            self.assertFalse(tg.save_tg_config(bad_cfg, Path(tmp) / "cfg.json")[0])
+        self.assertTrue(tg.is_non_loopback_host("0.0.0.0"))
+        self.assertFalse(tg.is_non_loopback_host("127.0.0.1"))
+
+        # 9. ACL hardening invocation with universal SIDs
+        with tempfile.TemporaryDirectory() as tmp:
+            t_zap = Path(tmp)
+            (t_zap / "bin").mkdir()
+            (t_zap / "lua").mkdir()
+            with mock.patch.object(bk, "is_admin", return_value=True), mock.patch.object(
+                bk, "_run_cmd", return_value=(0, "ok", "")
+            ) as run_mock:
+                ok_acl, _ = bk.harden_service_directory_acl(str(t_zap), whole_dir=False)
+                self.assertTrue(ok_acl)
+                self.assertEqual(run_mock.call_count, 2)
+                icacls_args = run_mock.call_args_list[0][0][0]
+                self.assertEqual(icacls_args[0].lower(), "icacls.exe")
+                self.assertIn("*S-1-5-18:(OI)(CI)F", icacls_args)
+                self.assertIn("*S-1-5-32-544:(OI)(CI)F", icacls_args)
+                self.assertIn("*S-1-5-32-545:(OI)(CI)RX", icacls_args)
 
     def test_v130_config_ui_state_persistence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

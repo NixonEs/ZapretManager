@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import struct
@@ -25,12 +26,14 @@ FINAL_APP_DIR = DIST_DIR / "ZapretManager"
 BUNDLED_ZAPRET_DIR = APP_DIR / "zapret"
 BUNDLED_TG_PROXY_DIR = APP_DIR / "tg-proxy"
 ZIP_PATH = DIST_DIR / f"ZapretManager-v{APP_VERSION}-portable.zip"
+SHA256_PATH = DIST_DIR / "SHA256SUMS.txt"
 LEGACY_ZIPS = (
     DIST_DIR / "ZapretManager-v2.0-portable.zip",
     DIST_DIR / "ZapretManager-v1.0.0-portable.zip",
     DIST_DIR / "ZapretManager-v1.1.0-portable.zip",
     DIST_DIR / "ZapretManager-v1.2.0-portable.zip",
     DIST_DIR / "ZapretManager-v1.3.0-portable.zip",
+    DIST_DIR / "ZapretManager-v2.0.0-portable.zip",
 )
 ALLOWED_TEMPLATE_LINES = {
     "list-exclude-user.txt": {
@@ -338,6 +341,9 @@ def build() -> None:
         if bad is not None:
             raise RuntimeError(f"ZIP integrity check failed on: {bad}")
 
+    sha256_hex = hashlib.sha256(ZIP_PATH.read_bytes()).hexdigest()
+    SHA256_PATH.write_text(f"{sha256_hex}  {ZIP_PATH.name}\n", encoding="utf-8")
+
     synced_final, skipped_files = sync_app_dir(APP_DIR, FINAL_APP_DIR)
 
     folder_mb = dir_size_bytes(APP_DIR) / (1024 * 1024)
@@ -350,6 +356,7 @@ def build() -> None:
     else:
         print(f"Note: {FINAL_APP_DIR} is currently in use (running ZapretManager.exe); ZIP updated cleanly.")
     print(f"Built zip archive: {ZIP_PATH} ({zip_mb:.2f} MB)")
+    print(f"SHA256 ({SHA256_PATH}): {sha256_hex}")
     print("ZIP testzip(): OK (None)")
 
 

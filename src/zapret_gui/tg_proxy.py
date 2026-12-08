@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import ipaddress
 import json
 import os
 import re
@@ -120,10 +121,33 @@ def _validate_dc_ip_lines(dc_lines: list[str]) -> tuple[bool, list[str], str]:
     return True, cleaned, ""
 
 
+def is_valid_tg_host(host: str) -> bool:
+    clean = (host or "").strip()
+    if not clean:
+        return False
+    if clean.lower() == "localhost":
+        return True
+    try:
+        ipaddress.ip_address(clean)
+        return True
+    except ValueError:
+        return False
+
+
+def is_non_loopback_host(host: str) -> bool:
+    clean = (host or "").strip()
+    if not clean or clean.lower() == "localhost":
+        return False
+    try:
+        return not ipaddress.ip_address(clean).is_loopback
+    except ValueError:
+        return False
+
+
 def save_tg_config(cfg: dict[str, Any], config_path: Path = TG_CONFIG_FILE) -> tuple[bool, str]:
     host = str(cfg.get("host", "127.0.0.1")).strip()
-    if not host:
-        return False, "Укажите IP/хост прокси (обычно 127.0.0.1)."
+    if not is_valid_tg_host(host):
+        return False, "Некорректный IP/хост прокси (ожидается IPv4/IPv6 или localhost, например 127.0.0.1)."
 
     try:
         port = int(cfg.get("port", 1443))
@@ -183,11 +207,15 @@ def build_tg_proxy_url(cfg: dict[str, Any]) -> str:
 
 def open_in_telegram(cfg: dict[str, Any]) -> tuple[bool, str]:
     url = build_tg_proxy_url(cfg)
+    host = str(cfg.get("host", "127.0.0.1")).strip() or "127.0.0.1"
+    if host in ("0.0.0.0", "::", "::0"):
+        host = "127.0.0.1"
+    port = int(cfg.get("port", 1443))
     try:
         os.startfile(url)
-        return True, f"Открыта ссылка подключения в Telegram: {url}"
+        return True, f"Открыта ссылка подключения в Telegram ({host}:{port}, secret скрыт)."
     except Exception as exc:
-        return False, f"Не удалось открыть Telegram ({exc}). Скопируйте ссылку и вставьте в «Избранное»."
+        return False, f"Не удалось открыть Telegram ({exc}). Нажмите «Скопировать ссылку» и вставьте её себе в «Избранное»."
 
 
 def get_tg_autostart() -> tuple[bool, str]:
@@ -207,7 +235,10 @@ def set_tg_autostart(enabled: bool, exe_path: str) -> tuple[bool, str]:
             if enabled:
                 if not exe_path or not Path(exe_path).is_file():
                     return False, "Не найден файл TgWsProxy_windows.exe для добавления в автозапуск."
-                winreg.SetValueEx(key, TG_RUN_REG_NAME, 0, winreg.REG_SZ, f'"{exe_path}"')
+                resolved_exe = str(Path(exe_path).resolve())
+                if any(ch in resolved_exe for ch in ('"', "\r", "\n", "\x00")):
+                    return False, "Путь к TgWsProxy_windows.exe содержит недопустимые символы."
+                winreg.SetValueEx(key, TG_RUN_REG_NAME, 0, winreg.REG_SZ, f'"{resolved_exe}"')
                 return True, "TG WS Proxy добавлен в автозапуск Windows."
             try:
                 winreg.DeleteValue(key, TG_RUN_REG_NAME)
@@ -458,6 +489,7 @@ def get_latest_tg_release(exe_path: str) -> TgReleaseInfo:
             TG_GITHUB_API_LATEST,
             timeout=8,
             extra_headers={"Accept": "application/vnd.github+json"},
+            require_trusted_host=True,
         )
         data = json.loads(raw.decode("utf-8", errors="ignore"))
     except Exception as exc:
@@ -472,12 +504,15 @@ def get_latest_tg_release(exe_path: str) -> TgReleaseInfo:
 
     tag = str(data.get("tag_name") or "").strip()
     remote_ver = tag.lstrip("vV")
-    rel_url = str(data.get("html_url") or f"{TG_GITHUB_RELEASE_URL}{tag}")
+    default_rel_url = f"{TG_GITHUB_RELEASE_URL}{tag}" if tag else TG_GITHUB_RELEASE_URL
+    cand_rel_url = str(data.get("html_url") or "")
+    rel_url = cand_rel_url if bk.is_trusted_release_url(cand_rel_url) else default_rel_url
     exe_url = ""
     for asset in data.get("assets", []):
         name = str(asset.get("name") or "")
-        if name.lower() == "tgwsproxy_windows.exe":
-            exe_url = str(asset.get("browser_download_url") or "")
+        cand_dl = str(asset.get("browser_download_url") or "")
+        if name.lower() == "tgwsproxy_windows.exe" and bk.is_trusted_download_url(cand_dl):
+            exe_url = cand_dl
             break
 
     if not remote_ver or not exe_url:
@@ -504,11 +539,13 @@ def download_and_update_tg_proxy(exe_path: str, rel: TgReleaseInfo) -> tuple[boo
         return False, "Не указан путь к TgWsProxy_windows.exe."
     if not rel.exe_url:
         return False, "Отсутствует ссылка на скачивание TgWsProxy_windows.exe."
+    if not bk.is_trusted_download_url(rel.exe_url):
+        return False, "Отклонена ссылка на TgWsProxy_windows.exe с недоверенного домена."
 
     target = Path(exe_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
-        payload = bk._http_get_bytes(rel.exe_url, timeout=90)
+        payload = bk._http_get_bytes(rel.exe_url, timeout=90, require_trusted_host=True)
     except Exception as exc:
         return False, f"Не удалось скачать обновление TG WS Proxy: {exc}"
 

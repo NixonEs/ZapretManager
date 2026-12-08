@@ -8,7 +8,7 @@
 - **Все настройки Zapret 2.0.0:** `YouTube WS` (`ws-disorder` / `ws-disorder2` / `ws-fake`), `IPSet Filter` (`none` / `loaded` / `any`), `Game Filter` (TCP/UDP и свои диапазоны портов), замена активных `.bin`-фейков.
 - **Умные списки и сканер браузеров:** редактирование `list-exclude-user.txt`, `list-general-user.txt`, `ipset-exclude-user.txt` и анализ истории Chrome / Edge / Comet / Firefox для добавления российских доменов в исключения.
 - **TG WS Proxy (Telegram Desktop):** запуск/остановка/перезапуск, подключение Telegram в 1 клик (`tg://proxy`), KPI-плитки статистики из `proxy.log`, маскировка Secret, сворачиваемые расширенные настройки, редактор `config.json` с пресетами `DC → IP` и автообновление `TgWsProxy_windows.exe` с GitHub.
-- **Диагностика, 1-клик DoH и отчёт:** проверка конфликтующих служб и драйверов, включение системного шифрованного DNS (Cloudflare / Quad9 / Google DoH) на Windows 11, быстрый тест сайтов, автообновление Zapret, TG Proxy и самого **ZapretManager** с GitHub с сохранением всех настроек и кнопка копирования обезличенного отчёта о проблеме.
+- **Диагностика, 1-клик DoH и отчёт:** проверка конфликтующих служб, драйверов и NTFS ACL каталога службы (`bin\\`/`lua\\`), включение системного шифрованного DNS (Cloudflare / Quad9 / Google DoH) на Windows 11, быстрый тест сайтов, автообновление Zapret, TG Proxy и самого **ZapretManager** с доверенных доменов GitHub (и проверкой `SHA256SUMS.txt` для самообновления), безопасный фильтр записей `hosts` и кнопка копирования обезличенного отчёта о проблеме.
 - **Удобный Obsidian Bento UI v2.0 и встроенная справка:** светящаяся Hero-кнопка защиты, Bento-дашборд, переключатели `ToggleSwitch`, карточки режимов, всплывающие уведомления (toast), поиск по спискам и справке (`Ctrl+F`), память размера/позиции окна и горячие клавиши (`Ctrl+1..6`, `Ctrl+S`, `F5`).
 
 ## Запуск из исходников
@@ -26,7 +26,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install pyinstaller
 .\.venv\Scripts\python.exe build_exe.py
 ```
-Готовый архив появится в `dist/ZapretManager-v<версия>-portable.zip`.
+Готовый архив и контрольная сумма появятся в `dist/ZapretManager-v<версия>-portable.zip` и `dist/SHA256SUMS.txt`.
 
 ## Благодарности
 - [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube)
