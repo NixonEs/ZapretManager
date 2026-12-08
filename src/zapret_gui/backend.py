@@ -650,6 +650,42 @@ def enable_tcp_timestamps() -> tuple[bool, str]:
     return False, err2 or out2 or "Не удалось включить TCP timestamps (нужны права администратора)"
 
 
+def _is_file_readable(path: Path) -> bool:
+    try:
+        with path.open("rb") as f:
+            f.read(1)
+        return True
+    except OSError:
+        return False
+
+
+def repair_broken_service_file_acls(zdir: str) -> tuple[bool, str]:
+    if not zdir or not is_admin():
+        return False, ""
+    base = Path(zdir)
+    if not base.is_dir():
+        return False, ""
+
+    probes: list[Path] = []
+    winws_exe = base / "bin" / "winws2.exe"
+    if winws_exe.is_file():
+        probes.append(winws_exe)
+    bin_dir = base / "bin"
+    if bin_dir.is_dir():
+        first_bin = next(bin_dir.glob("*.bin"), None)
+        if first_bin is not None:
+            probes.append(first_bin)
+    lua_dir = base / "lua"
+    if lua_dir.is_dir():
+        first_lua = next(lua_dir.glob("*.lua"), None)
+        if first_lua is not None:
+            probes.append(first_lua)
+
+    if any(not _is_file_readable(p) for p in probes):
+        return harden_service_directory_acl(zdir, whole_dir=False)
+    return False, ""
+
+
 def _format_service_start_error(prefix: str, raw_err: str) -> str:
     msg = f"{prefix}: {raw_err}"
     low = (raw_err or "").lower()
@@ -738,7 +774,7 @@ def harden_service_directory_acl(zdir: str, whole_dir: bool = False) -> tuple[bo
                     )
 
     winws_exe = base / "bin" / "winws2.exe"
-    if winws_exe.is_file() and not os.access(winws_exe, os.R_OK):
+    if winws_exe.is_file() and not _is_file_readable(winws_exe):
         _run_cmd(["icacls.exe", str(base / "bin"), "/reset", "/T", "/C", "/Q"], timeout=20, encoding="oem")
         errors.append("bin\\winws2.exe оказался недоступен для чтения; права сброшены к наследуемым.")
 
@@ -995,17 +1031,38 @@ def get_active_fakes(zdir: str) -> ActiveFakesInfo:
     if not bin_dir.is_dir():
         return ActiveFakesInfo("(не найдено)", "(не найдено)", [])
 
+    all_bins = sorted(bin_dir.glob("*.bin"))
+    if is_admin() and any(not _is_file_readable(p) for p in all_bins):
+        repair_broken_service_file_acls(zdir)
+
     fakes: dict[str, str] = {}
     available: list[str] = []
-    for p in sorted(bin_dir.glob("*.bin")):
+    for p in all_bins:
         if not p.name.upper().startswith("ACTIVE_"):
             available.append(p.stem)
-            fakes[_sha256_file(p)] = p.stem
+            try:
+                fakes[_sha256_file(p)] = p.stem
+            except OSError:
+                continue
 
     disc_path = bin_dir / "ACTIVE_DISCORD_UDP.bin"
     game_path = bin_dir / "ACTIVE_GAME_UDP.bin"
-    cur_disc = fakes.get(_sha256_file(disc_path), "(пользовательский)") if disc_path.is_file() else "(не найдено)"
-    cur_game = fakes.get(_sha256_file(game_path), "(пользовательский)") if game_path.is_file() else "(не найдено)"
+    if disc_path.is_file():
+        try:
+            cur_disc = fakes.get(_sha256_file(disc_path), "(пользовательский)")
+        except OSError:
+            cur_disc = "(нет доступа)"
+    else:
+        cur_disc = "(не найдено)"
+
+    if game_path.is_file():
+        try:
+            cur_game = fakes.get(_sha256_file(game_path), "(пользовательский)")
+        except OSError:
+            cur_game = "(нет доступа)"
+    else:
+        cur_game = "(не найдено)"
+
     return ActiveFakesInfo(cur_disc, cur_game, available)
 
 

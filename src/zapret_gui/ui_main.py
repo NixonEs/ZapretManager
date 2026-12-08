@@ -2115,6 +2115,9 @@ class MainWindow(QMainWindow):
 
     def refresh_all(self) -> None:
         zdir = self.cfg.zapret_dir
+        repaired, rep_msg = bk.repair_broken_service_file_acls(zdir)
+        if repaired and rep_msg:
+            self.log(f"Автовосстановление прав NTFS: {rep_msg}")
         self.refresh_status_only()
 
         # Strategies combo

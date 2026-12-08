@@ -352,7 +352,7 @@ class TestBackend(unittest.TestCase):
                 self.assertEqual(Path(cfg_mod.detect_tg_proxy_exe()).resolve(), bundled_exe.resolve())
 
     def test_v120_benchmark_helpers_and_sanitized_report(self) -> None:
-        self.assertEqual(APP_VERSION, "2.0.2")
+        self.assertEqual(APP_VERSION, "2.0.3")
 
         quick = bk.select_benchmark_strategies(ZDIR, full=False)
         full = bk.select_benchmark_strategies(ZDIR, full=True)
@@ -379,7 +379,7 @@ class TestBackend(unittest.TestCase):
             diag_items=[bk.DiagnosticItem("bfe", "BFE", "ok", "Running")],
             test_results=[bk.ConnectivityResult("YouTube", "https://www.youtube.com", "200", 0.5, True, "Доступен")],
         )
-        self.assertIn("ZapretManager v2.0.2 Report", report)
+        self.assertIn("ZapretManager v2.0.3 Report", report)
         self.assertIn("TG WS Proxy:", report)
         self.assertIn("YouTube: HTTP 200", report)
         self.assertNotIn(str(Path.home()), report)
@@ -605,6 +605,42 @@ class TestBackend(unittest.TestCase):
         )
         self.assertIn("Ошибка 5", err_hint)
         self.assertIn("антивирусом", err_hint)
+
+        # 10. get_active_fakes & repair_broken_service_file_acls stay resilient on unreadable files
+        with tempfile.TemporaryDirectory() as tmp:
+            t_zap = Path(tmp)
+            bdir = t_zap / "bin"
+            ldir = t_zap / "lua"
+            bdir.mkdir()
+            ldir.mkdir()
+            (bdir / "winws2.exe").write_bytes(b"MZ")
+            (bdir / "sample.bin").write_bytes(b"123")
+            (bdir / "ACTIVE_DISCORD_UDP.bin").write_bytes(b"123")
+            (bdir / "ACTIVE_GAME_UDP.bin").write_bytes(b"123")
+            (ldir / "test.lua").write_text("-- lua\n", encoding="utf-8")
+
+            with mock.patch.object(bk, "is_admin", return_value=False), mock.patch.object(
+                bk, "_sha256_file", side_effect=PermissionError(13, "denied")
+            ):
+                fakes_res = bk.get_active_fakes(str(t_zap))
+                self.assertEqual(fakes_res.current_discord, "(нет доступа)")
+                self.assertEqual(fakes_res.current_game, "(нет доступа)")
+                self.assertEqual(fakes_res.available_fakes, ["sample"])
+
+            with mock.patch.object(bk, "is_admin", return_value=True), mock.patch.object(
+                bk, "_is_file_readable", return_value=True
+            ), mock.patch.object(bk, "harden_service_directory_acl") as hard_mock:
+                repaired_no, _ = bk.repair_broken_service_file_acls(str(t_zap))
+                self.assertFalse(repaired_no)
+                hard_mock.assert_not_called()
+
+            with mock.patch.object(bk, "is_admin", return_value=True), mock.patch.object(
+                bk, "_is_file_readable", return_value=False
+            ), mock.patch.object(bk, "harden_service_directory_acl", return_value=(True, "fixed")) as hard_mock:
+                repaired_yes, rep_msg = bk.repair_broken_service_file_acls(str(t_zap))
+                self.assertTrue(repaired_yes)
+                self.assertEqual(rep_msg, "fixed")
+                hard_mock.assert_called_once_with(str(t_zap), whole_dir=False)
 
     def test_v130_config_ui_state_persistence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
