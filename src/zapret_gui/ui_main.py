@@ -45,6 +45,7 @@ from PySide6.QtWidgets import (
 
 from . import APP_VERSION
 from . import backend as bk
+from . import metrics as mt
 from . import tg_proxy as tg
 from .config import (
     AppConfig,
@@ -61,11 +62,13 @@ from .widgets import (
     Card,
     CollapsibleLogDrawer,
     CollapsibleSection,
+    FlowLayout,
     InfoButton,
     MetricTile,
     ModeChip,
     OptionTileGroup,
     PowerOrbButton,
+    SparklineMetricTile,
     StatusPill,
     TableWithEmptyState,
     ToastBanner,
@@ -360,6 +363,10 @@ class MainWindow(QMainWindow):
         self._last_diag_items: list[bk.DiagnosticItem] = []
         self._last_test_results: list[bk.ConnectivityResult] = []
         self._force_quit = False
+        self._proc_metrics = mt.ProcessMetricsCollector()
+        self._tg_tracker = mt.TgTrafficTracker()
+        self._metrics_history = mt.MetricsHistory(max_points=30)
+        self._pulse_busy = False
 
         self.setWindowTitle(f"Zapret Manager v{APP_VERSION}")
         self.setMinimumSize(960, 640)
@@ -379,6 +386,13 @@ class MainWindow(QMainWindow):
         self._timer.setInterval(8000)
         self._timer.timeout.connect(self.refresh_status_only)
         self._timer.start()
+
+        self._pulse_timer = QTimer(self)
+        self._pulse_timer.setInterval(60000)
+        self._pulse_timer.timeout.connect(self._on_auto_pulse_tick)
+        if self.cfg.live_metrics_enabled:
+            self._pulse_timer.start()
+            QTimer.singleShot(1800, self._on_run_pulse_probe)
 
         if self.cfg.auto_check_updates:
             QTimer.singleShot(1400, self._auto_check_app_updates_silent)
@@ -409,7 +423,7 @@ class MainWindow(QMainWindow):
         # Sidebar
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(252)
+        sidebar.setFixedWidth(240)
         sb_lay = QVBoxLayout(sidebar)
         sb_lay.setContentsMargins(14, 18, 14, 14)
         sb_lay.setSpacing(8)
@@ -630,8 +644,8 @@ class MainWindow(QMainWindow):
     def _build_page_home(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(24, 20, 24, 20)
-        lay.setSpacing(14)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
 
         # Header + top quick actions
         top_hdr = QHBoxLayout()
@@ -739,8 +753,7 @@ class MainWindow(QMainWindow):
         self.lbl_hero_sub.setWordWrap(True)
         hero_mid.addWidget(self.lbl_hero_sub)
 
-        chips_row = QHBoxLayout()
-        chips_row.setSpacing(6)
+        chips_row = FlowLayout(h_spacing=6, v_spacing=6)
         self.chip_winws = ModeChip("winws2: —")
         self.chip_windivert = ModeChip("WinDivert: —")
         self.chip_ytws = ModeChip("YouTube WS: —")
@@ -748,7 +761,6 @@ class MainWindow(QMainWindow):
         self.chip_gf = ModeChip("GameFilter: —")
         for ch in (self.chip_winws, self.chip_windivert, self.chip_ytws, self.chip_ipset, self.chip_gf):
             chips_row.addWidget(ch)
-        chips_row.addStretch()
         hero_mid.addLayout(chips_row)
 
         hero_actions = QHBoxLayout()
@@ -873,6 +885,44 @@ class MainWindow(QMainWindow):
         bento_row.addWidget(strat_card, 1)
         bento_row.addWidget(tg_home_card, 1)
         lay.addLayout(bento_row)
+
+        # Compact Live Metrics Bento Strip
+        metrics_hdr = QHBoxLayout()
+        metrics_hdr.setContentsMargins(2, 2, 2, 0)
+        metrics_hdr.setSpacing(8)
+        m_lbl = QLabel("Живые метрики")
+        m_lbl.setObjectName("SectionTitle")
+        metrics_hdr.addWidget(m_lbl)
+        metrics_hdr.addWidget(InfoButton("live_metrics"))
+        metrics_hdr.addStretch()
+
+        self.sw_home_pulse = ToggleSwitch("Авто 60с")
+        self.sw_home_pulse.setChecked(self.cfg.live_metrics_enabled)
+        self.sw_home_pulse.toggled.connect(self._on_toggle_live_metrics)
+        self.btn_home_pulse = QPushButton("Замерить")
+        self.btn_home_pulse.clicked.connect(lambda: self._on_run_pulse_probe(manual=True))
+        btn_open_charts = QPushButton("Графики")
+        btn_open_charts.setObjectName("AccentBtn")
+        btn_open_charts.clicked.connect(lambda: self._switch_page(4))
+        metrics_hdr.addWidget(self.sw_home_pulse)
+        metrics_hdr.addWidget(self.btn_home_pulse)
+        metrics_hdr.addWidget(btn_open_charts)
+        lay.addLayout(metrics_hdr)
+
+        metrics_row = QHBoxLayout()
+        metrics_row.setSpacing(10)
+        self.tile_home_pulse = SparklineMetricTile("Пульс YT / DC", "—", "ожидание", "#10B981", spark_height=26)
+        self.tile_home_uptime = SparklineMetricTile("Аптайм Zapret", "—", "выкл", "#06B6D4", spark_height=26)
+        self.tile_home_tg_ws = SparklineMetricTile("TG WS маршрут", "—", "WS / CF", "#10B981", spark_height=26)
+        self.tile_home_tg_speed = SparklineMetricTile("Скорость TG", "0 B/s", "↑ / ↓", "#06B6D4", spark_height=26)
+        for m_tile in (
+            self.tile_home_pulse,
+            self.tile_home_uptime,
+            self.tile_home_tg_ws,
+            self.tile_home_tg_speed,
+        ):
+            metrics_row.addWidget(m_tile, 1)
+        lay.addLayout(metrics_row)
 
         # Compact Collapsible Log Drawer
         self.log_drawer = CollapsibleLogDrawer()
@@ -1516,6 +1566,93 @@ class MainWindow(QMainWindow):
         diag_card.root.addWidget(self.btn_fix_acl)
         lay.addWidget(diag_card)
 
+        # Live Metrics & Strategy History Card
+        metrics_card = Card()
+        m_hdr_right = QWidget()
+        mhr_lay = QHBoxLayout(m_hdr_right)
+        mhr_lay.setContentsMargins(0, 0, 0, 0)
+        mhr_lay.setSpacing(8)
+        self.sw_diag_pulse = ToggleSwitch("Авто-пульс 60с")
+        self.sw_diag_pulse.setChecked(self.cfg.live_metrics_enabled)
+        self.sw_diag_pulse.toggled.connect(self._on_toggle_live_metrics)
+        self.btn_diag_pulse = QPushButton("Замерить пульс")
+        self.btn_diag_pulse.setObjectName("AccentBtn")
+        self.btn_diag_pulse.clicked.connect(lambda: self._on_run_pulse_probe(manual=True))
+        mhr_lay.addWidget(self.sw_diag_pulse)
+        mhr_lay.addWidget(self.btn_diag_pulse)
+        metrics_card.add_header(
+            "Локальный мониторинг и графики",
+            "Задержки сервисов, аптайм и ресурсы процессов, доля прямого WS-маршрута Telegram и история автоподбора.",
+            "live_metrics",
+            m_hdr_right,
+        )
+
+        pulse_grid = QHBoxLayout()
+        pulse_grid.setSpacing(10)
+        self.tile_diag_yt = SparklineMetricTile("YouTube (пинг)", "—", "ср. —", "#10B981", spark_height=50, show_grid=True)
+        self.tile_diag_dc = SparklineMetricTile("Discord (пинг)", "—", "ср. —", "#06B6D4", spark_height=50, show_grid=True)
+        self.tile_diag_cf = SparklineMetricTile("Cloudflare (пинг)", "—", "ср. —", "#34D399", spark_height=50, show_grid=True)
+        for ptile in (self.tile_diag_yt, self.tile_diag_dc, self.tile_diag_cf):
+            pulse_grid.addWidget(ptile, 1)
+        metrics_card.root.addLayout(pulse_grid)
+
+        sys_tg_row = QHBoxLayout()
+        sys_tg_row.setSpacing(10)
+
+        proc_box = QFrame()
+        proc_box.setObjectName("MetricTile")
+        proc_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        pb_lay = QVBoxLayout(proc_box)
+        pb_lay.setContentsMargins(12, 10, 12, 10)
+        pb_lay.setSpacing(6)
+        pb_title = QLabel("Процессы (локально)")
+        pb_title.setObjectName("MetricLabel")
+        self.lbl_diag_winws_res = QLabel("winws2.exe: не запущен")
+        self.lbl_diag_winws_res.setWordWrap(True)
+        self.lbl_diag_winws_res.setStyleSheet("font-weight: 600; color: #F3F6FA;")
+        self.lbl_diag_tg_res = QLabel("TgWsProxy: не запущен")
+        self.lbl_diag_tg_res.setWordWrap(True)
+        self.lbl_diag_tg_res.setObjectName("MutedText")
+        pb_lay.addWidget(pb_title)
+        pb_lay.addWidget(self.lbl_diag_winws_res)
+        pb_lay.addWidget(self.lbl_diag_tg_res)
+        pb_lay.addStretch()
+
+        self.tile_diag_tg_speed = SparklineMetricTile(
+            "TG WS Proxy скорость и WS %",
+            "0 B/s",
+            "WS: —",
+            "#06B6D4",
+            spark_height=42,
+            show_grid=True,
+        )
+        sys_tg_row.addWidget(proc_box, 1)
+        sys_tg_row.addWidget(self.tile_diag_tg_speed, 1)
+        metrics_card.root.addLayout(sys_tg_row)
+
+        sh_hdr = QHBoxLayout()
+        sh_hdr.setSpacing(8)
+        sh_lbl = QLabel("История автоподбора стратегий (топ-3 каждого запуска)")
+        sh_lbl.setObjectName("MetricLabel")
+        btn_clear_sh = QPushButton("Очистить историю")
+        btn_clear_sh.clicked.connect(self._on_clear_strategy_history)
+        sh_hdr.addWidget(sh_lbl)
+        sh_hdr.addStretch()
+        sh_hdr.addWidget(btn_clear_sh)
+        metrics_card.root.addLayout(sh_hdr)
+
+        self.strat_hist_box = TableWithEmptyState(
+            ["Стратегия", "Успешность", "Ср. пинг", "Лучший", "Тестов"],
+            "История пуста — запустите «Автоподбор» на Главной, чтобы отслеживать самые стабильные стратегии.",
+            min_height=130,
+        )
+        self.strat_hist_table = self.strat_hist_box.table
+        self.strat_hist_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for col_i in (1, 2, 3, 4):
+            self.strat_hist_table.horizontalHeader().setSectionResizeMode(col_i, QHeaderView.ResizeMode.ResizeToContents)
+        metrics_card.root.addWidget(self.strat_hist_box)
+        lay.addWidget(metrics_card)
+
         # Tests Card
         test_card = Card()
         test_card.add_header(
@@ -1715,6 +1852,8 @@ class MainWindow(QMainWindow):
         self._save_ui_state()
         self._force_quit = True
         self._timer.stop()
+        if hasattr(self, "_pulse_timer"):
+            self._pulse_timer.stop()
         self.tray.hide()
         guard = getattr(self, "_instance_guard", None)
         if guard is not None:
@@ -2044,7 +2183,147 @@ class MainWindow(QMainWindow):
             self.sb_admin_pill.hide()
             self.btn_elevate.show()
 
+        self._refresh_process_metrics_ui()
         self._refresh_tg_status_only()
+
+    def _refresh_process_metrics_ui(self) -> None:
+        pm = self._proc_metrics.collect()
+        zm = pm.get("zapret", mt.ProcessMetrics())
+        tm = pm.get("tg", mt.ProcessMetrics())
+
+        if zm.running:
+            up_str = mt.format_uptime(zm.uptime_sec)
+            self._metrics_history.push("winws_ram_mb", zm.ram_mb)
+            self.tile_home_uptime.set_metric(
+                up_str,
+                f"{zm.ram_mb:.1f} МБ • {zm.cpu_pct:.1f}%",
+                "#10B981",
+                self._metrics_history.values("winws_ram_mb"),
+                "#06B6D4",
+            )
+            self.lbl_diag_winws_res.setText(
+                f"winws2.exe (PID {', '.join(map(str, zm.pids))}): аптайм {up_str} • {zm.ram_mb:.1f} МБ • CPU {zm.cpu_pct:.1f}%"
+            )
+            self.lbl_diag_winws_res.setStyleSheet("font-weight: 600; color: #6EE7B7;")
+        else:
+            self._metrics_history.push("winws_ram_mb", 0.0)
+            self.tile_home_uptime.set_metric(
+                "Выкл",
+                "нет процесса",
+                "#8B97A8",
+                self._metrics_history.values("winws_ram_mb"),
+                "#475569",
+            )
+            self.lbl_diag_winws_res.setText("winws2.exe: не запущен")
+            self.lbl_diag_winws_res.setStyleSheet("font-weight: 500; color: #8B97A8;")
+
+        if tm.running:
+            tg_up = mt.format_uptime(tm.uptime_sec)
+            self.lbl_diag_tg_res.setText(
+                f"TgWsProxy (PID {', '.join(map(str, tm.pids))}): аптайм {tg_up} • {tm.ram_mb:.1f} МБ • CPU {tm.cpu_pct:.1f}%"
+            )
+        else:
+            self.lbl_diag_tg_res.setText("TgWsProxy: не запущен")
+
+    def _refresh_strategy_history_table(self) -> None:
+        entries = mt.load_strategy_history()
+        summary = mt.summarize_strategy_history(entries)
+        self.strat_hist_table.setRowCount(len(summary))
+        for row, item in enumerate(summary):
+            self.strat_hist_table.setItem(row, 0, QTableWidgetItem(item["bat_name"]))
+            pct = item["avg_ok_pct"]
+            ok_item = QTableWidgetItem(f"{pct}%")
+            ok_item.setForeground(QColor("#4ADE80" if pct >= 90 else ("#FBBF24" if pct >= 50 else "#F87171")))
+            self.strat_hist_table.setItem(row, 1, ok_item)
+            self.strat_hist_table.setItem(row, 2, QTableWidgetItem(f"{item['avg_ms']} мс" if item["avg_ms"] > 0 else "—"))
+            self.strat_hist_table.setItem(row, 3, QTableWidgetItem(f"{item['best_ms']} мс" if item["best_ms"] > 0 else "—"))
+            self.strat_hist_table.setItem(row, 4, QTableWidgetItem(str(item["runs"])))
+        self.strat_hist_box.set_empty(len(summary) == 0)
+
+    def _on_clear_strategy_history(self) -> None:
+        mt.clear_strategy_history()
+        self._refresh_strategy_history_table()
+        self.log("История автоподбора стратегий очищена.")
+        self.show_toast("История автоподбора очищена.", "ok")
+
+    def _on_toggle_live_metrics(self, checked: bool) -> None:
+        self.cfg.live_metrics_enabled = bool(checked)
+        save_config(self.cfg)
+        for sw in (self.sw_home_pulse, self.sw_diag_pulse):
+            if sw.isChecked() != checked:
+                sw.blockSignals(True)
+                sw.setChecked(checked)
+                sw.blockSignals(False)
+        if checked:
+            self._pulse_timer.start()
+            self._on_run_pulse_probe(manual=False)
+        else:
+            self._pulse_timer.stop()
+
+    def _on_auto_pulse_tick(self) -> None:
+        if self.cfg.live_metrics_enabled and self.isVisible() and not self._pulse_busy:
+            self._on_run_pulse_probe(manual=False)
+
+    def _on_run_pulse_probe(self, manual: bool = False) -> None:
+        if self._pulse_busy:
+            return
+        self._pulse_busy = True
+
+        def _done(samples: dict[str, mt.ServicePulseSample]) -> None:
+            self._pulse_busy = False
+            yt = samples.get("youtube")
+            dc = samples.get("discord")
+            cf = samples.get("cloudflare")
+
+            self._metrics_history.push("youtube_ms", float(yt.ms) if (yt and yt.ok) else None)
+            self._metrics_history.push("discord_ms", float(dc.ms) if (dc and dc.ok) else None)
+            self._metrics_history.push("cloudflare_ms", float(cf.ms) if (cf and cf.ok) else None)
+
+            ok_ms = [float(s.ms) for s in (yt, dc, cf) if s and s.ok]
+            avg_all = round(sum(ok_ms) / len(ok_ms), 1) if ok_ms else None
+            self._metrics_history.push("pulse_avg_ms", avg_all)
+
+            yt_str = f"{yt.ms}" if (yt and yt.ok) else "×"
+            dc_str = f"{dc.ms}" if (dc and dc.ok) else "×"
+            cf_str = f"{cf.ms}" if (cf and cf.ok) else "×"
+
+            if avg_all is not None:
+                accent = "#10B981" if len(ok_ms) == 3 else "#F59E0B"
+                val_txt = f"{int(round(avg_all))} мс"
+            else:
+                accent = "#EF4444"
+                val_txt = "Нет связи"
+
+            self.tile_home_pulse.set_metric(
+                val_txt,
+                f"YT {yt_str} • DC {dc_str}",
+                accent,
+                self._metrics_history.values("pulse_avg_ms"),
+                accent,
+            )
+
+            for key, tile, color in (
+                ("youtube_ms", self.tile_diag_yt, "#10B981"),
+                ("discord_ms", self.tile_diag_dc, "#06B6D4"),
+                ("cloudflare_ms", self.tile_diag_cf, "#34D399"),
+            ):
+                last_v, avg_v, min_v = self._metrics_history.stats(key)
+                if last_v is not None:
+                    sub = f"ср {int(round(avg_v))} • мин {int(round(min_v))}" if (avg_v is not None and min_v is not None) else ""
+                    tile.set_metric(f"{int(round(last_v))} мс", sub, color, self._metrics_history.values(key), color)
+                else:
+                    sub = f"ср {int(round(avg_v))} мс" if avg_v is not None else "недоступен"
+                    tile.set_metric("Таймаут", sub, "#EF4444", self._metrics_history.values(key), color)
+
+            if manual:
+                self.log(f"Замер пульса: YouTube {yt_str} мс, Discord {dc_str} мс, Cloudflare {cf_str} мс.")
+
+        self._run_async(
+            mt.probe_service_pulse,
+            _done,
+            busy_btn=self.btn_diag_pulse if manual else None,
+            busy_text="Замер...",
+        )
 
     def _refresh_tg_status_only(self) -> None:
         tst = tg.get_tg_status(self.cfg.tg_proxy_exe)
@@ -2091,7 +2370,48 @@ class MainWindow(QMainWindow):
             self.home_tg_active.setText(stats["active"])
             self.home_tg_traffic.setText(f"↑{stats['up']} ↓{stats['down']}")
             self.home_tg_routes.setText(f"{stats['ws']} / {stats['cf']}")
+
+            try:
+                ws_cnt = int(stats["ws"])
+                cf_cnt = int(stats["cf"])
+            except ValueError:
+                ws_cnt, cf_cnt = 0, 0
+            ws_pct = mt.compute_ws_share_pct(ws_cnt, cf_cnt)
+            self._metrics_history.push("tg_ws_pct", ws_pct)
+            ws_val = f"WS {ws_pct:.0f}%" if ws_pct is not None else "—"
+            ws_color = "#10B981" if (ws_pct is not None and ws_pct >= 60.0) else "#F59E0B"
+            self.tile_home_tg_ws.set_metric(
+                ws_val,
+                f"{stats['ws']} / {stats['cf']}",
+                ws_color if ws_pct is not None else "#8B97A8",
+                self._metrics_history.values("tg_ws_pct"),
+                ws_color if ws_pct is not None else "#10B981",
+            )
+
+            up_b = mt.parse_byte_size(stats["up"])
+            dn_b = mt.parse_byte_size(stats["down"])
+            up_bps, dn_bps, tot_bps = self._tg_tracker.update(up_b if tst.running else None, dn_b if tst.running else None)
+            speed_kbps = round(tot_bps / 1024.0, 2)
+            self._metrics_history.push("tg_speed_kbps", speed_kbps if tst.running else 0.0)
+            spd_txt = mt.format_speed(tot_bps) if tst.running else "Выкл"
+            spd_sub = f"↑{mt.format_speed(up_bps)}" if tst.running else "простой"
+            spd_accent = "#06B6D4" if tst.running else "#8B97A8"
+            self.tile_home_tg_speed.set_metric(
+                spd_txt,
+                spd_sub,
+                spd_accent,
+                self._metrics_history.values("tg_speed_kbps"),
+                "#06B6D4",
+            )
+            self.tile_diag_tg_speed.set_metric(
+                spd_txt,
+                f"WS {ws_pct:.0f}% ({stats['ws']}/{stats['cf']})" if ws_pct is not None else "нет данных",
+                spd_accent,
+                self._metrics_history.values("tg_speed_kbps"),
+                "#06B6D4",
+            )
         else:
+            self._tg_tracker.update(None, None)
             self.tile_tg_active.set_value("0" if tst.running else "—")
             self.tile_tg_total.set_value("—")
             self.tile_tg_routes.set_value("—")
@@ -2099,6 +2419,9 @@ class MainWindow(QMainWindow):
             self.home_tg_active.setText("0" if tst.running else "—")
             self.home_tg_traffic.setText("—")
             self.home_tg_routes.setText("—")
+            self.tile_home_tg_ws.set_metric("—", "WS / CF", "#8B97A8", self._metrics_history.values("tg_ws_pct"), "#10B981")
+            self.tile_home_tg_speed.set_metric("—", "нет лога", "#8B97A8", self._metrics_history.values("tg_speed_kbps"), "#06B6D4")
+            self.tile_diag_tg_speed.set_metric("—", "WS: —", "#8B97A8", self._metrics_history.values("tg_speed_kbps"), "#06B6D4")
 
         if tst.exe_exists:
             self.lbl_tg_exe.setText(
@@ -2193,6 +2516,7 @@ class MainWindow(QMainWindow):
             self._loading_lists = False
 
         self._refresh_tg_tab()
+        self._refresh_strategy_history_table()
 
     # ------------------------------------------------------------------ Service Actions
     def _on_hero_orb_clicked(self) -> None:
@@ -2362,7 +2686,11 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Папка Zapret", "Сначала выберите корректную папку Zapret 2.0.0.")
             return
         dlg = AutoStrategyDialog(self.cfg.zapret_dir, self)
-        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.selected_strategy:
+        res_code = dlg.exec()
+        if dlg._results:
+            mt.record_strategy_benchmark(dlg._results)
+            self._refresh_strategy_history_table()
+        if res_code == QDialog.DialogCode.Accepted and dlg.selected_strategy:
             self.combo_strategy.setCurrentText(dlg.selected_strategy)
             self._on_install_service()
 

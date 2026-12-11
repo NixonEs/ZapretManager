@@ -205,6 +205,7 @@ class AppConfig:
     window_x: Optional[int] = None
     window_y: Optional[int] = None
     last_tab: int = 0
+    live_metrics_enabled: bool = True
 
 
 def _clamp_int(val: Any, default: int, min_val: int, max_val: int) -> int:
@@ -250,6 +251,7 @@ def load_config(path: Path = CONFIG_PATH) -> AppConfig:
             window_x=_optional_int(raw.get("window_x")),
             window_y=_optional_int(raw.get("window_y")),
             last_tab=_clamp_int(raw.get("last_tab"), 0, 0, 5),
+            live_metrics_enabled=bool(raw.get("live_metrics_enabled", True)),
         )
         changed = False
         if not cfg.zapret_dir or not _is_valid_zapret_dir(Path(cfg.zapret_dir)):

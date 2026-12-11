@@ -41,6 +41,7 @@ LEGACY_ZIPS = (
     DIST_DIR / "ZapretManager-v2.0.5-portable.zip",
     DIST_DIR / "ZapretManager-v2.0.6-portable.zip",
     DIST_DIR / "ZapretManager-v2.0.7-portable.zip",
+    DIST_DIR / "ZapretManager-v2.0.8-portable.zip",
 )
 ALLOWED_TEMPLATE_LINES = {
     "list-exclude-user.txt": {
@@ -319,9 +320,10 @@ def build() -> None:
 
     subprocess.run(cmd, cwd=str(ROOT), check=True)
 
-    leaked_cfg = APP_DIR / "app_config.json"
-    if leaked_cfg.exists():
-        leaked_cfg.unlink()
+    for leaked_name in ("app_config.json", "strategy_history.json"):
+        leaked_file = APP_DIR / leaked_name
+        if leaked_file.exists():
+            leaked_file.unlink()
 
     bundle_zapret()
     bundle_tg_proxy()

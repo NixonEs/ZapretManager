@@ -356,7 +356,7 @@ class TestBackend(unittest.TestCase):
                 self.assertEqual(Path(cfg_mod.detect_tg_proxy_exe()).resolve(), bundled_exe.resolve())
 
     def test_v120_benchmark_helpers_and_sanitized_report(self) -> None:
-        self.assertEqual(APP_VERSION, "2.0.8")
+        self.assertEqual(APP_VERSION, "2.1.0")
 
         quick = bk.select_benchmark_strategies(ZDIR, full=False)
         full = bk.select_benchmark_strategies(ZDIR, full=True)
@@ -383,7 +383,7 @@ class TestBackend(unittest.TestCase):
             diag_items=[bk.DiagnosticItem("bfe", "BFE", "ok", "Running")],
             test_results=[bk.ConnectivityResult("YouTube", "https://www.youtube.com", "200", 0.5, True, "Доступен")],
         )
-        self.assertIn("ZapretManager v2.0.8 Report", report)
+        self.assertIn("ZapretManager v2.1.0 Report", report)
         self.assertIn("TG WS Proxy:", report)
         self.assertIn("YouTube: HTTP 200", report)
         self.assertNotIn(str(Path.home()), report)
@@ -760,6 +760,81 @@ class TestBackend(unittest.TestCase):
             finally:
                 first.release()
                 second.release()
+
+    def test_v210_local_metrics_and_strategy_history(self) -> None:
+        from zapret_gui import metrics as mt
+
+        self.assertEqual(mt.format_uptime(0), "—")
+        self.assertEqual(mt.format_uptime(45), "45с")
+        self.assertEqual(mt.format_uptime(725), "12м")
+        self.assertEqual(mt.format_uptime(3 * 3600 + 14 * 60), "3ч 14м")
+        self.assertEqual(mt.format_uptime(2 * 86400 + 5 * 3600), "2д 5ч")
+
+        self.assertEqual(mt.parse_byte_size("512B"), 512)
+        self.assertEqual(mt.parse_byte_size("10KB"), 10240)
+        self.assertEqual(mt.parse_byte_size("1.5MB"), int(round(1.5 * 1024 * 1024)))
+        self.assertIsNone(mt.parse_byte_size("invalid"))
+
+        self.assertEqual(mt.format_speed(500), "500 B/s")
+        self.assertEqual(mt.format_speed(2048), "2.0 KB/s")
+        self.assertEqual(mt.format_speed(2 * 1024 * 1024), "2.00 MB/s")
+        self.assertEqual(mt.compute_ws_share_pct(80, 20), 80.0)
+        self.assertIsNone(mt.compute_ws_share_pct(0, 0))
+
+        tracker = mt.TgTrafficTracker()
+        self.assertEqual(tracker.update(1000, 2000, now=10.0), (0.0, 0.0, 0.0))
+        up_s, dn_s, tot_s = tracker.update(3000, 6000, now=12.0)
+        self.assertAlmostEqual(up_s, 1000.0)
+        self.assertAlmostEqual(dn_s, 2000.0)
+        self.assertAlmostEqual(tot_s, 3000.0)
+        # Counter reset (e.g. proxy restarted) returns 0 safely
+        self.assertEqual(tracker.update(100, 200, now=14.0), (0.0, 0.0, 0.0))
+
+        hist = mt.MetricsHistory(max_points=3)
+        hist.push("yt", 120.0)
+        hist.push("yt", None)
+        hist.push("yt", 100.0)
+        hist.push("yt", 80.0)
+        self.assertEqual(hist.values("yt"), [None, 100.0, 80.0])
+        last_v, avg_v, min_v = hist.stats("yt")
+        self.assertEqual(last_v, 80.0)
+        self.assertEqual(avg_v, 90.0)
+        self.assertEqual(min_v, 80.0)
+
+        pm = mt.ProcessMetricsCollector().collect()
+        self.assertIn("zapret", pm)
+        self.assertIn("tg", pm)
+        self.assertIsInstance(pm["zapret"], mt.ProcessMetrics)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hpath = Path(tmp) / "strategy_history.json"
+            sample_res = [
+                bk.StrategyBenchResult("general.bat", 4, 5, 220, "ok"),
+                bk.StrategyBenchResult("general (FAKE TLS AUTO ALT3).bat", 5, 5, 110, "ok"),
+                bk.StrategyBenchResult("general (ALT).bat", 5, 5, 150, "ok"),
+                bk.StrategyBenchResult("general (EXP).bat", 1, 5, 400, "bad"),
+            ]
+            mt.record_strategy_benchmark(sample_res, path=hpath)
+            mt.record_strategy_benchmark(
+                [bk.StrategyBenchResult("general (FAKE TLS AUTO ALT3).bat", 5, 5, 90, "ok")],
+                path=hpath,
+            )
+            loaded = mt.load_strategy_history(hpath)
+            self.assertEqual(len(loaded), 4)
+            summary = mt.summarize_strategy_history(loaded)
+            self.assertEqual(summary[0]["bat_name"], "general (FAKE TLS AUTO ALT3).bat")
+            self.assertEqual(summary[0]["runs"], 2)
+            self.assertEqual(summary[0]["avg_ok_pct"], 100)
+            self.assertEqual(summary[0]["avg_ms"], 100)
+            self.assertEqual(summary[0]["best_ms"], 90)
+            mt.clear_strategy_history(hpath)
+            self.assertFalse(hpath.is_file())
+
+            cfg_p = Path(tmp) / "cfg.json"
+            c1 = cfg_mod.AppConfig(zapret_dir=ZDIR, live_metrics_enabled=False)
+            cfg_mod.save_config(c1, cfg_p)
+            c2 = cfg_mod.load_config(cfg_p)
+            self.assertFalse(c2.live_metrics_enabled)
 
 
 if __name__ == "__main__":

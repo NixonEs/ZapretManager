@@ -1,13 +1,15 @@
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFontMetrics,
+    QLinearGradient,
     QMouseEvent,
     QPainter,
+    QPainterPath,
     QPen,
     QPolygonF,
     QRadialGradient,
@@ -19,6 +21,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QMessageBox,
     QPushButton,
     QSizePolicy,
@@ -161,8 +164,74 @@ class ModeChip(QLabel):
         self.setText(text)
         self.setStyleSheet(
             f"background-color: {bg}; border: 1px solid {border}; color: {fg}; "
-            "border-radius: 8px; padding: 4px 10px; font-size: 11px; font-weight: 500;"
+            "border-radius: 8px; padding: 3px 8px; font-size: 11px; font-weight: 500;"
         )
+
+
+class FlowLayout(QLayout):
+    """Minimal wrapping layout so chip bars never force horizontal overflow."""
+
+    def __init__(self, h_spacing: int = 6, v_spacing: int = 6, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._items: list[Any] = []
+        self._h_space = h_spacing
+        self._v_space = v_spacing
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item: Any) -> None:
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> Any:
+        return self._items[index] if 0 <= index < len(self._items) else None
+
+    def takeAt(self, index: int) -> Any:
+        return self._items.pop(index) if 0 <= index < len(self._items) else None
+
+    def expandingDirections(self) -> Qt.Orientation:
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._do_layout(QRect(0, 0, max(1, width), 0), test_only=True)
+
+    def setGeometry(self, rect: QRect) -> None:
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        return size + QSize(m.left() + m.right(), m.top() + m.bottom())
+
+    def _do_layout(self, rect: QRect, test_only: bool) -> int:
+        m = self.contentsMargins()
+        effective = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        x = effective.x()
+        y = effective.y()
+        line_h = 0
+        for item in self._items:
+            sz = item.sizeHint()
+            next_x = x + sz.width() + self._h_space
+            if next_x - self._h_space > effective.right() + 1 and line_h > 0:
+                x = effective.x()
+                y += line_h + self._v_space
+                next_x = x + sz.width() + self._h_space
+                line_h = 0
+            if not test_only:
+                item.setGeometry(QRect(QPoint(x, y), sz))
+            x = next_x
+            line_h = max(line_h, sz.height())
+        return y + line_h - rect.y() + m.bottom()
 
 
 class ToggleSwitch(QCheckBox):
@@ -652,6 +721,187 @@ class MetricTile(QFrame):
             self.lbl_value.setStyleSheet(f"font-size: 16px; font-weight: 700; color: {accent};")
         else:
             self.lbl_value.setStyleSheet("font-size: 16px; font-weight: 700; color: #F3F6FA;")
+
+
+class SparklineWidget(QWidget):
+    """Lightweight QPainter sparkline for latency/throughput series."""
+
+    def __init__(
+        self,
+        height: int = 28,
+        color: str = "#10B981",
+        show_grid: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._values: list[Optional[float]] = []
+        self._color = QColor(color)
+        self._show_grid = show_grid
+        self.setFixedHeight(max(18, int(height)))
+        self.setMinimumWidth(40)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def set_values(self, values: list[Optional[float]], color: str | None = None) -> None:
+        self._values = list(values)
+        if color:
+            self._color = QColor(color)
+        self.update()
+
+    def paintEvent(self, _event: Any) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        w = float(self.width())
+        h = float(self.height())
+        pad_x = 4.0
+        pad_y = 4.0
+        plot_w = max(4.0, w - 2.0 * pad_x)
+        plot_h = max(4.0, h - 2.0 * pad_y)
+        base_y = pad_y + plot_h
+
+        if self._show_grid:
+            p.setPen(QPen(QColor(34, 43, 57, 170), 1.0, Qt.PenStyle.DashLine))
+            p.drawLine(QPointF(pad_x, pad_y + plot_h * 0.5), QPointF(w - pad_x, pad_y + plot_h * 0.5))
+            p.drawLine(QPointF(pad_x, base_y), QPointF(w - pad_x, base_y))
+
+        valid = [v for v in self._values if v is not None]
+        if len(valid) < 2:
+            p.setPen(QPen(QColor("#243042"), 1.0, Qt.PenStyle.DashLine))
+            p.drawLine(QPointF(pad_x, base_y - 2.0), QPointF(w - pad_x, base_y - 2.0))
+            if len(valid) == 1:
+                cx = w - pad_x - 3.0
+                cy = pad_y + plot_h * 0.45
+                p.setBrush(self._color)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.drawEllipse(QPointF(cx, cy), 2.8, 2.8)
+            p.end()
+            return
+
+        lo = min(valid)
+        hi = max(valid)
+        span = (hi - lo) if (hi - lo) > 1e-6 else max(abs(hi) * 0.25, 1.0)
+        lo_pad = max(0.0, lo - span * 0.12)
+        hi_pad = lo_pad + span * 1.24 if (hi - lo) <= 1e-6 else hi + span * 0.12
+        norm_span = max(1e-6, hi_pad - lo_pad)
+
+        n = len(self._values)
+        step_x = plot_w / max(1, n - 1)
+
+        segments: list[list[QPointF]] = []
+        current_seg: list[QPointF] = []
+        fail_pts: list[QPointF] = []
+        last_valid_pt: Optional[QPointF] = None
+
+        for idx, val in enumerate(self._values):
+            x = pad_x + idx * step_x
+            if val is None:
+                if current_seg:
+                    segments.append(current_seg)
+                    current_seg = []
+                fail_pts.append(QPointF(x, base_y - 2.0))
+                continue
+            ratio = max(0.0, min(1.0, (val - lo_pad) / norm_span))
+            y = base_y - ratio * plot_h
+            pt = QPointF(x, y)
+            current_seg.append(pt)
+            last_valid_pt = pt
+        if current_seg:
+            segments.append(current_seg)
+
+        for seg in segments:
+            if len(seg) >= 2:
+                fill_path = QPainterPath(QPointF(seg[0].x(), base_y))
+                for pt in seg:
+                    fill_path.lineTo(pt)
+                fill_path.lineTo(QPointF(seg[-1].x(), base_y))
+                fill_path.closeSubpath()
+
+                grad = QLinearGradient(0.0, pad_y, 0.0, base_y)
+                c_top = QColor(self._color)
+                c_top.setAlpha(62)
+                c_bot = QColor(self._color)
+                c_bot.setAlpha(0)
+                grad.setColorAt(0.0, c_top)
+                grad.setColorAt(1.0, c_bot)
+                p.fillPath(fill_path, grad)
+
+                line_path = QPainterPath(seg[0])
+                for pt in seg[1:]:
+                    line_path.lineTo(pt)
+                p.setPen(QPen(self._color, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                p.drawPath(line_path)
+
+        p.setPen(Qt.PenStyle.NoPen)
+        if fail_pts:
+            p.setBrush(QColor("#EF4444"))
+            for fpt in fail_pts:
+                p.drawEllipse(fpt, 2.2, 2.2)
+
+        if last_valid_pt is not None:
+            glow = QColor(self._color)
+            glow.setAlpha(90)
+            p.setBrush(glow)
+            p.drawEllipse(last_valid_pt, 4.6, 4.6)
+            p.setBrush(self._color)
+            p.drawEllipse(last_valid_pt, 2.5, 2.5)
+
+        p.end()
+
+
+class SparklineMetricTile(QFrame):
+    """Compact Bento KPI tile combining title, live value, subtitle, and sparkline."""
+
+    def __init__(
+        self,
+        title: str,
+        value: str = "—",
+        sub: str = "",
+        spark_color: str = "#10B981",
+        spark_height: int = 26,
+        show_grid: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("MetricTile")
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(11, 9, 11, 8)
+        lay.setSpacing(2)
+
+        self.lbl_title = QLabel(title)
+        self.lbl_title.setObjectName("MetricLabel")
+        self.lbl_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lay.addWidget(self.lbl_title)
+
+        self.lbl_value = QLabel(value)
+        self.lbl_value.setObjectName("MetricValue")
+        self.lbl_value.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lay.addWidget(self.lbl_value)
+
+        self.lbl_sub = QLabel(sub)
+        self.lbl_sub.setObjectName("MutedText")
+        self.lbl_sub.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lay.addWidget(self.lbl_sub)
+
+        self.spark = SparklineWidget(height=spark_height, color=spark_color, show_grid=show_grid)
+        lay.addWidget(self.spark)
+
+    def set_metric(
+        self,
+        value: str,
+        sub: str = "",
+        accent: str | None = None,
+        series: list[Optional[float]] | None = None,
+        spark_color: str | None = None,
+    ) -> None:
+        self.lbl_value.setText(value)
+        self.lbl_sub.setText(sub)
+        color = accent or "#F3F6FA"
+        self.lbl_value.setStyleSheet(f"font-size: 16px; font-weight: 700; color: {color};")
+        if series is not None:
+            self.spark.set_values(series, spark_color or accent)
 
 
 class TableWithEmptyState(QWidget):

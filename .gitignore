@@ -19,5 +19,6 @@ vendor/
 
 # Local user config
 app_config.json
+strategy_history.json
 .pytest_cache/
 .vscode/
