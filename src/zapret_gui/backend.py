@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes as wintypes
 import glob
 import hashlib
 import hmac
@@ -30,7 +31,17 @@ from typing import Any, Callable, Optional
 import psutil
 
 from . import APP_VERSION
-from .config import SAFE_SYSTEM_ZAPRET_DIR, get_app_dir
+from .config import (
+    SAFE_LOGS_DIR,
+    SAFE_PROGRAM_DATA_DIR,
+    SAFE_STAGING_DIR,
+    SAFE_SYSTEM_ZAPRET_DIR,
+    get_app_dir,
+)
+
+_SERVICE_LOCK = threading.RLock()
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
 
 CREATE_NO_WINDOW = 0x08000000
 DETACHED_PROCESS = 0x00000008
@@ -110,16 +121,37 @@ SELF_UPDATE_PS1_SCRIPT = """param(
     [Parameter(Mandatory=$true)][int]$TargetPid,
     [Parameter(Mandatory=$true)][string]$PayloadDir,
     [Parameter(Mandatory=$true)][string]$AppDir,
-    [Parameter(Mandatory=$true)][string]$StageDir
+    [Parameter(Mandatory=$true)][string]$StageDir,
+    [Parameter(Mandatory=$false)][string]$LogFile = ""
 )
 $ErrorActionPreference = 'Stop'
-$logFile = Join-Path $env:TEMP 'ZapretManager_last_update.log'
-function Write-UpdLog([string]$Msg) {
-    $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
-    Add-Content -LiteralPath $logFile -Value "[$ts] $Msg" -Encoding UTF8 -ErrorAction SilentlyContinue
+if (-not $LogFile) {
+    $LogFile = Join-Path $env:ProgramData 'Zapret2Manager\\logs\\last_update.log'
 }
 
-Set-Content -LiteralPath $logFile -Value "Starting update PID=$TargetPid -> $AppDir" -Encoding UTF8 -ErrorAction SilentlyContinue
+function Assert-NotReparsePoint([string]$P) {
+    if ([string]::IsNullOrWhiteSpace($P)) { return }
+    if (Test-Path -LiteralPath $P) {
+        $item = Get-Item -LiteralPath $P -Force -ErrorAction Stop
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Unsafe reparse point detected: $P"
+        }
+    }
+}
+
+$logParent = Split-Path -Parent $LogFile
+if ($logParent -and -not (Test-Path -LiteralPath $logParent)) {
+    New-Item -ItemType Directory -Path $logParent -Force | Out-Null
+}
+Assert-NotReparsePoint $logParent
+Assert-NotReparsePoint $LogFile
+
+function Write-UpdLog([string]$Msg) {
+    $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+    Add-Content -LiteralPath $LogFile -Value "[$ts] $Msg" -Encoding UTF8 -ErrorAction SilentlyContinue
+}
+
+Set-Content -LiteralPath $LogFile -Value "Starting update PID=$TargetPid -> $AppDir" -Encoding UTF8 -ErrorAction SilentlyContinue
 for ($i = 0; $i -lt 60; $i++) {
     if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { break }
     Start-Sleep -Milliseconds 500
@@ -127,23 +159,38 @@ for ($i = 0; $i -lt 60; $i++) {
 Start-Sleep -Milliseconds 600
 
 try {
+    Assert-NotReparsePoint $StageDir
+    Assert-NotReparsePoint $PayloadDir
+    Assert-NotReparsePoint $AppDir
+
     $targetInternal = Join-Path $AppDir '_internal'
     $bakInternal = Join-Path $AppDir '_internal.upd_bak'
     $srcInternal = Join-Path $PayloadDir '_internal'
     $targetExe = Join-Path $AppDir 'ZapretManager.exe'
+    $bakExe = Join-Path $AppDir 'ZapretManager.exe.upd_bak'
     $srcExe = Join-Path $PayloadDir 'ZapretManager.exe'
     $srcReadme = Join-Path $PayloadDir 'README.txt'
     $targetReadme = Join-Path $AppDir 'README.txt'
+
+    Assert-NotReparsePoint $targetInternal
+    Assert-NotReparsePoint $bakInternal
+    Assert-NotReparsePoint $targetExe
+    Assert-NotReparsePoint $bakExe
+
+    if ((Test-Path -LiteralPath $targetExe) -and -not (Test-Path -LiteralPath $bakExe)) {
+        Copy-Item -LiteralPath $targetExe -Destination $bakExe -Force
+    }
 
     $applied = $false
     $lastErr = $null
     for ($attempt = 1; $attempt -le 10; $attempt++) {
         try {
-            if (Test-Path -LiteralPath $bakInternal) {
-                Remove-Item -LiteralPath $bakInternal -Recurse -Force
-            }
             if (Test-Path -LiteralPath $targetInternal) {
-                Move-Item -LiteralPath $targetInternal -Destination $bakInternal -Force
+                if (-not (Test-Path -LiteralPath $bakInternal)) {
+                    Move-Item -LiteralPath $targetInternal -Destination $bakInternal -Force
+                } else {
+                    Remove-Item -LiteralPath $targetInternal -Recurse -Force
+                }
             }
             Copy-Item -LiteralPath $srcInternal -Destination $targetInternal -Recurse -Force
             Copy-Item -LiteralPath $srcExe -Destination $targetExe -Force
@@ -153,18 +200,29 @@ try {
             if (Test-Path -LiteralPath $bakInternal) {
                 Remove-Item -LiteralPath $bakInternal -Recurse -Force -ErrorAction SilentlyContinue
             }
+            if (Test-Path -LiteralPath $bakExe) {
+                Remove-Item -LiteralPath $bakExe -Force -ErrorAction SilentlyContinue
+            }
             $applied = $true
             break
         } catch {
             $lastErr = $_
             Write-UpdLog "Attempt $attempt failed: $($_.Exception.Message)"
-            if (-not (Test-Path -LiteralPath $targetInternal) -and (Test-Path -LiteralPath $bakInternal)) {
-                Move-Item -LiteralPath $bakInternal -Destination $targetInternal -Force -ErrorAction SilentlyContinue
-            }
             Start-Sleep -Milliseconds 500
         }
     }
     if (-not $applied) {
+        Write-UpdLog "Update retries exhausted, restoring backup..."
+        if ((Test-Path -LiteralPath $bakInternal) -and (Test-Path -LiteralPath $targetInternal)) {
+            Remove-Item -LiteralPath $targetInternal -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        if ((Test-Path -LiteralPath $bakInternal) -and -not (Test-Path -LiteralPath $targetInternal)) {
+            Move-Item -LiteralPath $bakInternal -Destination $targetInternal -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $bakExe) {
+            Copy-Item -LiteralPath $bakExe -Destination $targetExe -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $bakExe -Force -ErrorAction SilentlyContinue
+        }
         throw $lastErr
     }
 
@@ -175,9 +233,12 @@ try {
     Write-UpdLog "FAILED: $($_.Exception.Message)"
     throw
 } finally {
-    Set-Location -LiteralPath $env:TEMP -ErrorAction SilentlyContinue
+    Set-Location -LiteralPath $env:SystemRoot -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $StageDir) {
-        Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue
+        try {
+            Assert-NotReparsePoint $StageDir
+            Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue
+        } catch { }
     }
 }
 """
@@ -314,10 +375,104 @@ class ConnectivityResult:
     detail: str
 
 
+def _system_exe(name: str) -> str:
+    sysroot = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+    sys32 = sysroot / "System32"
+    low = (name or "").strip().lower()
+    mapping = {
+        "powershell.exe": sys32 / "WindowsPowerShell" / "v1.0" / "powershell.exe",
+        "powershell": sys32 / "WindowsPowerShell" / "v1.0" / "powershell.exe",
+        "sc.exe": sys32 / "sc.exe",
+        "sc": sys32 / "sc.exe",
+        "icacls.exe": sys32 / "icacls.exe",
+        "icacls": sys32 / "icacls.exe",
+        "net.exe": sys32 / "net.exe",
+        "net": sys32 / "net.exe",
+        "netsh.exe": sys32 / "netsh.exe",
+        "netsh": sys32 / "netsh.exe",
+        "taskkill.exe": sys32 / "taskkill.exe",
+        "taskkill": sys32 / "taskkill.exe",
+        "curl.exe": sys32 / "curl.exe",
+        "curl": sys32 / "curl.exe",
+        "explorer.exe": sys32 / "explorer.exe",
+        "explorer": sys32 / "explorer.exe",
+    }
+    if low in mapping:
+        return str(mapping[low])
+    return name
+
+
+def _resolve_cmd_args(args: list[str]) -> list[str]:
+    if not args:
+        return args
+    first = args[0]
+    if os.sep not in first and "/" not in first and ":" not in first:
+        resolved = _system_exe(first)
+        if resolved != first:
+            return [resolved, *args[1:]]
+    return args
+
+
+def _is_reparse_point(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetFileAttributesW.argtypes = [wintypes.LPCWSTR]
+        k32.GetFileAttributesW.restype = wintypes.DWORD
+        attrs = int(k32.GetFileAttributesW(str(path)))
+        if attrs != _INVALID_FILE_ATTRIBUTES and (attrs & _FILE_ATTRIBUTE_REPARSE_POINT):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _assert_no_reparse_points(path: Path) -> None:
+    for cand in (path, path.parent, SAFE_PROGRAM_DATA_DIR):
+        if cand.exists() and _is_reparse_point(cand):
+            raise PermissionError(f"Обнаружена небезопасная ссылка (reparse point): {cand}")
+
+
+def _ensure_admin_private_dir(path: Path, allow_users_rx: bool = False) -> Path:
+    _assert_no_reparse_points(path)
+    path.mkdir(parents=True, exist_ok=True)
+    if _is_reparse_point(path):
+        raise PermissionError(f"Обнаружена небезопасная ссылка (reparse point): {path}")
+    if is_admin():
+        cmd = [
+            _system_exe("icacls.exe"),
+            str(path),
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)F",
+            "/grant:r",
+            "*S-1-5-32-544:(OI)(CI)F",
+        ]
+        if allow_users_rx:
+            cmd.extend(["/grant:r", "*S-1-5-32-545:(OI)(CI)RX"])
+        rc, out, err = _run_cmd(cmd, timeout=15, encoding="oem")
+        if rc != 0:
+            raise PermissionError(f"Не удалось защитить права каталога {path}: {err or out}")
+    return path
+
+
+def _create_secure_staging_dir(prefix: str) -> Path:
+    if is_admin():
+        _ensure_admin_private_dir(SAFE_PROGRAM_DATA_DIR, allow_users_rx=True)
+        base = _ensure_admin_private_dir(SAFE_STAGING_DIR, allow_users_rx=False)
+        return Path(tempfile.mkdtemp(prefix=prefix, dir=str(base)))
+    return Path(tempfile.mkdtemp(prefix=prefix))
+
+
 def _run_cmd(args: list[str], timeout: int = 20, encoding: str = "utf-8") -> tuple[int, str, str]:
+    resolved_args = _resolve_cmd_args(args)
     try:
         proc = subprocess.run(
-            args,
+            resolved_args,
             capture_output=True,
             text=True,
             encoding=encoding,
@@ -794,7 +949,7 @@ def repair_broken_service_file_acls(zdir: str) -> tuple[bool, str]:
 
     if any(not _is_file_readable(p) for p in probes):
         if _is_system_service_dir(zdir):
-            return harden_service_directory_acl(zdir, whole_dir=False)
+            return harden_service_directory_acl(zdir, whole_dir=True)
         return restore_inherited_directory_acl(zdir)
     return False, ""
 
@@ -819,17 +974,25 @@ def harden_service_directory_acl(zdir: str, whole_dir: bool = False) -> tuple[bo
     base = Path(zdir)
     if not base.is_dir():
         return False, f"Папка Zapret не найдена: {zdir}"
+    try:
+        _assert_no_reparse_points(base)
+    except PermissionError as exc:
+        return False, str(exc)
 
     targets = [base] if whole_dir else [p for p in (base / "bin", base / "lua") if p.is_dir()]
     if not targets:
         return False, "Не найдены каталоги службы (bin/lua) для защиты прав."
 
+    icacls_exe = _system_exe("icacls.exe")
     errors: list[str] = []
     for target in targets:
+        if _is_reparse_point(target):
+            errors.append(f"{target.name}: обнаружена ссылка (reparse point)")
+            continue
         # Step 1: set directory ACL WITHOUT /T so file DACLs are never wiped by (OI)(CI)-only grants.
         rc, out, err = _run_cmd(
             [
-                "icacls.exe",
+                icacls_exe,
                 str(target),
                 "/inheritance:r",
                 "/grant:r",
@@ -854,14 +1017,14 @@ def harden_service_directory_acl(zdir: str, whole_dir: bool = False) -> tuple[bo
         if has_children:
             glob_target = str(target / "*")
             rc_rst, out_rst, err_rst = _run_cmd(
-                ["icacls.exe", glob_target, "/reset", "/T", "/C", "/Q"],
+                [icacls_exe, glob_target, "/reset", "/T", "/C", "/Q"],
                 timeout=20,
                 encoding="oem",
             )
             if rc_rst != 0:
                 _run_cmd(
                     [
-                        "icacls.exe",
+                        icacls_exe,
                         glob_target,
                         "/grant:r",
                         "*S-1-5-18:F",
@@ -877,7 +1040,7 @@ def harden_service_directory_acl(zdir: str, whole_dir: bool = False) -> tuple[bo
                     encoding="oem",
                 )
                 rc_rst2, out_rst2, err_rst2 = _run_cmd(
-                    ["icacls.exe", glob_target, "/reset", "/T", "/C", "/Q"],
+                    [icacls_exe, glob_target, "/reset", "/T", "/C", "/Q"],
                     timeout=20,
                     encoding="oem",
                 )
@@ -888,7 +1051,7 @@ def harden_service_directory_acl(zdir: str, whole_dir: bool = False) -> tuple[bo
 
     winws_exe = base / "bin" / "winws2.exe"
     if winws_exe.is_file() and not _is_file_readable(winws_exe):
-        _run_cmd(["icacls.exe", str(base / "bin"), "/reset", "/T", "/C", "/Q"], timeout=20, encoding="oem")
+        _run_cmd([icacls_exe, str(base / "bin"), "/reset", "/T", "/C", "/Q"], timeout=20, encoding="oem")
         errors.append("bin\\winws2.exe оказался недоступен для чтения; права сброшены к наследуемым.")
 
     if errors:
@@ -928,150 +1091,282 @@ def check_service_acl_risky(zdir: str) -> tuple[bool, str]:
     return False, "Права доступа к bin\\ защищены (запись только у SYSTEM и Администраторов)"
 
 
+def _wait_service_state(
+    service_name: str,
+    expected_states: tuple[str, ...],
+    timeout_sec: float = 6.0,
+    poll_sec: float = 0.25,
+) -> str:
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+    state = query_service_state(service_name)
+    while state not in expected_states and time.monotonic() < deadline:
+        time.sleep(poll_sec)
+        state = query_service_state(service_name)
+    return state
+
+
+def _extract_service_zapret_dir(image_path: str) -> str:
+    if not image_path:
+        return ""
+    m = re.search(r'"?([^"]+?)[\\/]bin[\\/]winws2?\.exe', str(image_path), re.IGNORECASE)
+    return m.group(1).strip() if m else ""
+
+
+def sync_zapret_to_system_service_dir(
+    src_zdir: str,
+    dst_dir: Optional[Path] = None,
+) -> tuple[bool, str, str]:
+    """Mirror Zapret files into protected SAFE_SYSTEM_ZAPRET_DIR for LocalSystem execution."""
+    if not validate_zapret_dir(src_zdir):
+        return False, str(dst_dir or SAFE_SYSTEM_ZAPRET_DIR), "Указана некорректная папка Zapret 2.0.0."
+
+    src = Path(src_zdir).resolve()
+    dst = Path(dst_dir) if dst_dir is not None else SAFE_SYSTEM_ZAPRET_DIR
+    if dst_dir is None and _is_system_service_dir(str(src)):
+        return True, str(src), ""
+
+    try:
+        if dst.resolve() == src:
+            return True, str(src), ""
+    except OSError:
+        pass
+
+    try:
+        if is_admin() and dst_dir is None:
+            _ensure_admin_private_dir(SAFE_PROGRAM_DATA_DIR, allow_users_rx=True)
+        _assert_no_reparse_points(dst)
+        dst.mkdir(parents=True, exist_ok=True)
+        if _is_reparse_point(dst):
+            return False, str(dst), f"Небезопасная ссылка (reparse point): {dst}"
+
+        # Mirror *.bat strategies cleanly so stale bats are removed
+        src_bats = {p.name.lower(): p for p in src.glob("*.bat") if p.is_file()}
+        for old_bat in dst.glob("*.bat"):
+            if old_bat.name.lower() not in src_bats:
+                old_bat.unlink()
+        for item in src.iterdir():
+            dst_item = dst / item.name
+            if item.is_dir():
+                if item.name.lower() in ("bin", "lua", "lists", "utils"):
+                    shutil.copytree(item, dst_item, dirs_exist_ok=True)
+            elif item.is_file():
+                shutil.copy2(item, dst_item)
+
+        resolved_dst = str(dst.resolve())
+        if is_admin():
+            acl_ok, acl_msg = harden_service_directory_acl(resolved_dst, whole_dir=True)
+            if not acl_ok:
+                return False, resolved_dst, acl_msg
+        return True, resolved_dst, f"Файлы службы синхронизированы в защищённую папку: {resolved_dst}"
+    except Exception as exc:
+        return False, str(dst), f"Не удалось изолировать файлы службы в {dst}: {exc}"
+
+
+def _stop_zapret_for_mutation(stop_drivers: bool = False) -> None:
+    _run_cmd(["net", "stop", "zapret"], timeout=15, encoding="oem")
+    _wait_service_state("zapret", ("STOPPED", "NOT_INSTALLED"), timeout_sec=6.0)
+    for pname in ("winws.exe", "winws2.exe"):
+        _run_cmd(["taskkill.exe", "/IM", pname, "/F"], timeout=6, encoding="oem")
+    if stop_drivers:
+        for drv in ("WinDivert", "WinDivert14"):
+            if query_service_state(drv) != "NOT_INSTALLED":
+                _run_cmd(["net", "stop", drv], timeout=12, encoding="oem")
+                _wait_service_state(drv, ("STOPPED", "NOT_INSTALLED"), timeout_sec=6.0)
+
+
 def install_service(zdir: str, bat_name: str) -> tuple[bool, str]:
     if not is_admin():
         return False, "Для установки службы нужны права администратора."
     if not validate_zapret_dir(zdir):
         return False, "Указана некорректная папка Zapret 2.0.0."
 
-    try:
-        raw_args = parse_strategy_bat(zdir, bat_name)
-    except Exception as exc:
-        return False, str(exc)
+    with _SERVICE_LOCK:
+        _stop_zapret_for_mutation(stop_drivers=False)
 
-    if _is_system_service_dir(zdir):
-        acl_ok, acl_msg = harden_service_directory_acl(zdir, whole_dir=False)
-    else:
-        repair_broken_service_file_acls(zdir)
-        acl_ok, acl_msg = True, ""
-    enable_tcp_timestamps()
+        if _is_system_service_dir(zdir):
+            service_zdir = str(Path(zdir).resolve())
+            acl_ok, acl_msg = harden_service_directory_acl(service_zdir, whole_dir=True)
+            if not acl_ok:
+                return False, acl_msg
+        else:
+            sync_ok, service_zdir, sync_msg = sync_zapret_to_system_service_dir(zdir)
+            if not sync_ok:
+                return False, sync_msg
+            acl_ok, acl_msg = True, ""
 
-    bin_exe = str(Path(zdir) / "bin" / "winws2.exe")
-    full_bin_path = f'"{bin_exe}" {raw_args}'
+        try:
+            raw_args = parse_strategy_bat(service_zdir, bat_name)
+        except Exception as exc:
+            return False, str(exc)
 
-    _run_cmd(["net", "stop", "zapret"], timeout=15, encoding="oem")
-    _run_cmd(["sc.exe", "delete", "zapret"], timeout=10, encoding="oem")
-    time.sleep(0.4)
+        enable_tcp_timestamps()
 
-    rc, out, err = _run_cmd(
-        [
-            "sc.exe",
-            "create",
-            "zapret",
-            "binPath=",
-            full_bin_path,
-            "DisplayName=",
-            "zapret",
-            "start=",
-            "auto",
-        ],
-        timeout=15,
-        encoding="oem",
-    )
-    if rc != 0:
-        return False, f"Ошибка создания службы zapret: {err or out}"
+        bin_exe = str(Path(service_zdir) / "bin" / "winws2.exe")
+        full_bin_path = f'"{bin_exe}" {raw_args}'
 
-    _run_cmd(["sc.exe", "description", "zapret", "Zapret DPI bypass software"], timeout=10, encoding="oem")
+        if query_service_state("zapret") != "NOT_INSTALLED":
+            _run_cmd(["sc.exe", "delete", "zapret"], timeout=10, encoding="oem")
+            _wait_service_state("zapret", ("NOT_INSTALLED",), timeout_sec=6.0)
 
-    rc_start, out_start, err_start = _run_cmd(["sc.exe", "start", "zapret"], timeout=15, encoding="oem")
-    if rc_start != 0:
-        return False, _format_service_start_error("Служба создана, но не запустилась", err_start or out_start)
+        rc, out, err = -1, "", ""
+        for _ in range(6):
+            rc, out, err = _run_cmd(
+                [
+                    "sc.exe",
+                    "create",
+                    "zapret",
+                    "binPath=",
+                    full_bin_path,
+                    "DisplayName=",
+                    "zapret",
+                    "start=",
+                    "auto",
+                ],
+                timeout=15,
+                encoding="oem",
+            )
+            if rc == 0:
+                break
+            combined = f"{out}\n{err}".lower()
+            if rc in (1072, 1073) or any(tok in combined for tok in ("1072", "1073", "marked for deletion", "отмечена для удаления")):
+                time.sleep(0.4)
+                continue
+            break
 
-    stem = Path(bat_name).stem
-    try:
-        with winreg.CreateKey(
-            winreg.HKEY_LOCAL_MACHINE,
-            r"SYSTEM\CurrentControlSet\Services\zapret",
-        ) as key:
-            winreg.SetValueEx(key, "zapret-discord-youtube", 0, winreg.REG_SZ, stem)
-    except Exception as exc:
-        return True, f"Служба запущена ({stem}), но не удалось записать имя стратегии в реестр: {exc}"
+        if rc != 0:
+            return False, f"Ошибка создания службы zapret: {err or out}"
 
-    acl_note = "" if acl_ok else f" Предупреждение ACL: {acl_msg}"
-    return True, f"Служба zapret установлена и запущена со стратегией «{stem}».{acl_note}"
+        _run_cmd(["sc.exe", "description", "zapret", "Zapret DPI bypass software"], timeout=10, encoding="oem")
+
+        rc_start, out_start, err_start = _run_cmd(["sc.exe", "start", "zapret"], timeout=15, encoding="oem")
+        if rc_start != 0:
+            return False, _format_service_start_error("Служба создана, но не запустилась", err_start or out_start)
+
+        final_state = _wait_service_state("zapret", ("RUNNING",), timeout_sec=6.0)
+        if final_state != "RUNNING":
+            return False, _format_service_start_error(
+                "Служба создана, но не перешла в состояние RUNNING",
+                f"Текущее состояние: {final_state}",
+            )
+
+        stem = Path(bat_name).stem
+        try:
+            with winreg.CreateKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Services\zapret",
+            ) as key:
+                winreg.SetValueEx(key, "zapret-discord-youtube", 0, winreg.REG_SZ, stem)
+        except Exception as exc:
+            return True, f"Служба запущена ({stem}), но не удалось записать имя стратегии в реестр: {exc}"
+
+        iso_note = ""
+        if Path(service_zdir).resolve() != Path(zdir).resolve():
+            iso_note = f" (файлы службы изолированы в {service_zdir})"
+        acl_note = "" if acl_ok else f" Предупреждение ACL: {acl_msg}"
+        return True, f"Служба zapret установлена и запущена со стратегией «{stem}».{iso_note}{acl_note}"
 
 
-def restart_service() -> tuple[bool, str]:
+def restart_service(zdir: Optional[str] = None) -> tuple[bool, str]:
     if not is_admin():
         return False, "Для перезапуска службы нужны права администратора."
 
-    state = query_service_state("zapret")
-    if state == "NOT_INSTALLED":
-        return False, "Служба zapret не установлена. Выберите стратегию и нажмите «Установить / Переустановить службу»."
+    with _SERVICE_LOCK:
+        state = query_service_state("zapret")
+        if state == "NOT_INSTALLED":
+            return False, "Служба zapret не установлена. Выберите стратегию и нажмите «Установить / Переустановить службу»."
 
-    if state in ("RUNNING", "START_PENDING", "PAUSED"):
-        _run_cmd(["net", "stop", "zapret"], timeout=15, encoding="oem")
-        for _ in range(20):
-            if query_service_state("zapret") in ("STOPPED", "NOT_INSTALLED"):
-                break
-            time.sleep(0.25)
+        if state in ("RUNNING", "START_PENDING", "PAUSED", "STOP_PENDING"):
+            _stop_zapret_for_mutation(stop_drivers=False)
 
-    rc, out, err = _run_cmd(["sc.exe", "start", "zapret"], timeout=15, encoding="oem")
-    if rc == 0:
-        return True, "Служба zapret перезапущена."
-    return False, _format_service_start_error("Не удалось запустить службу zapret", err or out)
+        if zdir and validate_zapret_dir(zdir) and not _is_system_service_dir(zdir):
+            _, img_path = get_service_registry_info()
+            svc_dir = _extract_service_zapret_dir(img_path)
+            if svc_dir and _is_system_service_dir(svc_dir):
+                sync_ok, _, sync_msg = sync_zapret_to_system_service_dir(zdir)
+                if not sync_ok:
+                    return False, sync_msg
+
+        rc, out, err = _run_cmd(["sc.exe", "start", "zapret"], timeout=15, encoding="oem")
+        if rc != 0:
+            return False, _format_service_start_error("Не удалось запустить службу zapret", err or out)
+
+        final_state = _wait_service_state("zapret", ("RUNNING",), timeout_sec=6.0)
+        if final_state == "RUNNING":
+            return True, "Служба zapret перезапущена."
+        return False, _format_service_start_error(
+            "Служба zapret не перешла в состояние RUNNING",
+            f"Текущее состояние: {final_state}",
+        )
 
 
 def pause_service() -> tuple[bool, str]:
     if not is_admin():
         return False, "Для постановки службы на паузу нужны права администратора."
-    state = query_service_state("zapret")
-    if state == "NOT_INSTALLED":
-        return False, "Служба zapret не установлена."
-    if state == "STOPPED" and not get_winws_pids():
-        return True, "Служба zapret уже на паузе."
+    with _SERVICE_LOCK:
+        state = query_service_state("zapret")
+        if state == "NOT_INSTALLED":
+            return False, "Служба zapret не установлена."
+        if state == "STOPPED" and not get_winws_pids():
+            return True, "Служба zapret уже на паузе."
 
-    _run_cmd(["net", "stop", "zapret"], timeout=15, encoding="oem")
-    for _ in range(20):
-        if query_service_state("zapret") in ("STOPPED", "NOT_INSTALLED"):
-            break
-        time.sleep(0.25)
-    for pname in ("winws.exe", "winws2.exe"):
-        _run_cmd(["taskkill.exe", "/IM", pname, "/F"], timeout=6, encoding="oem")
-    return True, "Служба zapret поставлена на паузу (можно включать VPN)."
+        _stop_zapret_for_mutation(stop_drivers=False)
+        final_state = _wait_service_state("zapret", ("STOPPED", "NOT_INSTALLED"), timeout_sec=3.0)
+        rem_pids = get_winws_pids()
+        if final_state in ("STOPPED", "NOT_INSTALLED") and not rem_pids:
+            return True, "Служба zapret поставлена на паузу (можно включать VPN)."
+        return False, f"Не удалось полностью остановить службу zapret (состояние: {final_state}, PID: {rem_pids or 'нет'})."
 
 
 def resume_service() -> tuple[bool, str]:
     if not is_admin():
         return False, "Для возобновления службы нужны права администратора."
-    state = query_service_state("zapret")
-    if state == "NOT_INSTALLED":
-        return False, "Служба zapret не установлена. Выберите стратегию и установите службу."
-    if state == "RUNNING" and get_winws_pids():
-        return True, "Служба zapret уже работает."
+    with _SERVICE_LOCK:
+        state = query_service_state("zapret")
+        if state == "NOT_INSTALLED":
+            return False, "Служба zapret не установлена. Выберите стратегию и установите службу."
+        if state == "RUNNING" and get_winws_pids():
+            return True, "Служба zapret уже работает."
 
-    rc, out, err = _run_cmd(["sc.exe", "start", "zapret"], timeout=15, encoding="oem")
-    if rc == 0:
-        for _ in range(16):
-            if query_service_state("zapret") == "RUNNING":
-                break
-            time.sleep(0.25)
-        return True, "Служба zapret возобновлена."
-    return False, _format_service_start_error("Не удалось возобновить службу zapret", err or out)
+        rc, out, err = _run_cmd(["sc.exe", "start", "zapret"], timeout=15, encoding="oem")
+        if rc != 0:
+            return False, _format_service_start_error("Не удалось возобновить службу zapret", err or out)
+
+        final_state = _wait_service_state("zapret", ("RUNNING",), timeout_sec=6.0)
+        if final_state == "RUNNING":
+            return True, "Служба zapret возобновлена."
+        return False, _format_service_start_error(
+            "Служба zapret не перешла в состояние RUNNING",
+            f"Текущее состояние: {final_state}",
+        )
 
 
 def remove_service() -> tuple[bool, str]:
     if not is_admin():
         return False, "Для удаления службы нужны права администратора."
 
-    logs: list[str] = []
-    if query_service_state("zapret") != "NOT_INSTALLED":
-        _run_cmd(["net", "stop", "zapret"], timeout=15, encoding="oem")
-        rc, out, err = _run_cmd(["sc.exe", "delete", "zapret"], timeout=10, encoding="oem")
-        logs.append("Служба zapret удалена" if rc == 0 else f"zapret: {err or out}")
-    else:
-        logs.append("Служба zapret не была установлена")
+    with _SERVICE_LOCK:
+        logs: list[str] = []
+        if query_service_state("zapret") != "NOT_INSTALLED":
+            _run_cmd(["net", "stop", "zapret"], timeout=15, encoding="oem")
+            _wait_service_state("zapret", ("STOPPED", "NOT_INSTALLED"), timeout_sec=6.0)
+            rc, out, err = _run_cmd(["sc.exe", "delete", "zapret"], timeout=10, encoding="oem")
+            if rc == 0:
+                _wait_service_state("zapret", ("NOT_INSTALLED",), timeout_sec=4.0)
+            logs.append("Служба zapret удалена" if rc == 0 else f"zapret: {err or out}")
+        else:
+            logs.append("Служба zapret не была установлена")
 
-    for pname in ("winws.exe", "winws2.exe"):
-        _run_cmd(["taskkill.exe", "/IM", pname, "/F"], timeout=8, encoding="oem")
+        for pname in ("winws.exe", "winws2.exe"):
+            _run_cmd(["taskkill.exe", "/IM", pname, "/F"], timeout=8, encoding="oem")
 
-    for drv in ("WinDivert", "WinDivert14"):
-        if query_service_state(drv) != "NOT_INSTALLED":
-            _run_cmd(["net", "stop", drv], timeout=12, encoding="oem")
-            _run_cmd(["sc.exe", "delete", drv], timeout=10, encoding="oem")
-            logs.append(f"Драйвер {drv} остановлен и удалён")
+        for drv in ("WinDivert", "WinDivert14"):
+            if query_service_state(drv) != "NOT_INSTALLED":
+                _run_cmd(["net", "stop", drv], timeout=12, encoding="oem")
+                _wait_service_state(drv, ("STOPPED", "NOT_INSTALLED"), timeout_sec=6.0)
+                _run_cmd(["sc.exe", "delete", drv], timeout=10, encoding="oem")
+                logs.append(f"Драйвер {drv} остановлен и удалён")
 
-    return True, "; ".join(logs)
+        return True, "; ".join(logs)
 
 
 def get_ipset_info(zdir: str) -> tuple[str, int, bool]:
@@ -1596,8 +1891,25 @@ def run_diagnostics(zdir: str) -> list[DiagnosticItem]:
         )
     )
 
-    if _is_system_service_dir(zdir):
-        acl_risky, acl_detail = check_service_acl_risky(zdir)
+    svc_state_now = query_service_state("zapret")
+    _, svc_img = get_service_registry_info()
+    svc_dir = _extract_service_zapret_dir(svc_img) if svc_state_now != "NOT_INSTALLED" else ""
+    acl_check_dir = svc_dir or zdir
+    if svc_state_now != "NOT_INSTALLED" and not _is_system_service_dir(acl_check_dir):
+        items.append(
+            DiagnosticItem(
+                key="service_acl",
+                title="Защита прав папки службы (ACL)",
+                status="warn",
+                detail=(
+                    f"Служба zapret (SYSTEM) ссылается на пользовательскую папку {acl_check_dir}. "
+                    "Переустановите службу для изоляции в ProgramData."
+                ),
+                fix_action=None,
+            )
+        )
+    elif _is_system_service_dir(acl_check_dir):
+        acl_risky, acl_detail = check_service_acl_risky(acl_check_dir)
         items.append(
             DiagnosticItem(
                 key="service_acl",
@@ -1613,7 +1925,7 @@ def run_diagnostics(zdir: str) -> list[DiagnosticItem]:
                 key="service_acl",
                 title="Защита прав папки службы (ACL)",
                 status="ok",
-                detail="Портативная папка: сохранены обычные права для свободного удаления в Проводнике",
+                detail="Портативная папка свободно удаляется; при установке служба изолируется в ProgramData",
                 fix_action=None,
             )
         )
@@ -1810,6 +2122,29 @@ def _safe_extract_zip(zip_path: Path, extract_dir: Path) -> Path:
     raise ValueError("В скачанном архиве не найдена структура Zapret 2.0 (service.bat / bin\\winws2.exe / lists).")
 
 
+def _restore_tree_best_effort(src_dir: Path, dst_dir: Path) -> None:
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for root, dirs, files in os.walk(src_dir):
+        rel = Path(root).relative_to(src_dir)
+        cur_dst = dst_dir / rel
+        try:
+            cur_dst.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            continue
+        for d in dirs:
+            try:
+                (cur_dst / d).mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+        for fn in files:
+            src_file = Path(root) / fn
+            dst_file = cur_dst / fn
+            try:
+                shutil.copy2(src_file, dst_file)
+            except OSError:
+                pass
+
+
 def apply_zapret_archive(
     zdir: str,
     zip_path: Path,
@@ -1829,8 +2164,8 @@ def apply_zapret_archive(
     if was_installed and not is_admin():
         return False, "Для обновления работающей службы Zapret нужны права администратора."
 
-    with tempfile.TemporaryDirectory(prefix="zapret_upd_") as tmp_root:
-        tmp_path = Path(tmp_root)
+    tmp_path = _create_secure_staging_dir(prefix="zapret_upd_")
+    try:
         stage_dir = tmp_path / "stage"
         stage_dir.mkdir(parents=True, exist_ok=True)
         _emit("Распаковка и проверка архива...")
@@ -1857,72 +2192,74 @@ def apply_zapret_archive(
         _emit("Создание резервной копии текущей версии...")
         shutil.copytree(target, rollback_dir)
 
-        if manage_service and (was_installed or get_winws_pids()):
-            _emit("Остановка службы zapret и winws2.exe...")
-            _run_cmd(["net", "stop", "zapret"], timeout=15, encoding="oem")
-            for pname in ("winws.exe", "winws2.exe"):
-                _run_cmd(["taskkill.exe", "/IM", pname, "/F"], timeout=8, encoding="oem")
-            for drv in ("WinDivert", "WinDivert14"):
-                if query_service_state(drv) != "NOT_INSTALLED":
-                    _run_cmd(["net", "stop", drv], timeout=12, encoding="oem")
-            time.sleep(0.8)
+        with _SERVICE_LOCK:
+            if manage_service and (was_installed or get_winws_pids()):
+                _emit("Остановка службы zapret и winws2.exe...")
+                _stop_zapret_for_mutation(stop_drivers=True)
 
-        _emit("Установка новых файлов Zapret...")
-        try:
-            for old_bat in target.glob("*.bat"):
-                old_bat.unlink()
-            for sub in ("bin", "lua", "utils", "lists"):
-                sub_dst = target / sub
-                if sub_dst.exists():
-                    shutil.rmtree(sub_dst)
-            for item in src_root.iterdir():
-                dst_item = target / item.name
-                if item.is_dir():
-                    shutil.copytree(item, dst_item, dirs_exist_ok=True)
-                else:
-                    shutil.copy2(item, dst_item)
+            _emit("Установка новых файлов Zapret...")
+            try:
+                for old_bat in target.glob("*.bat"):
+                    old_bat.unlink()
+                for sub in ("bin", "lua", "utils", "lists"):
+                    sub_dst = target / sub
+                    if sub_dst.exists():
+                        shutil.rmtree(sub_dst)
+                for item in src_root.iterdir():
+                    dst_item = target / item.name
+                    if item.is_dir():
+                        shutil.copytree(item, dst_item, dirs_exist_ok=True)
+                    else:
+                        shutil.copy2(item, dst_item)
 
-            # Restore user lists and settings
-            (target / "lists").mkdir(parents=True, exist_ok=True)
-            for fn, raw in user_lists.items():
-                (target / "lists" / fn).write_bytes(raw)
+                # Restore user lists and settings
+                (target / "lists").mkdir(parents=True, exist_ok=True)
+                for fn, raw in user_lists.items():
+                    (target / "lists" / fn).write_bytes(raw)
 
-            (target / "utils").mkdir(parents=True, exist_ok=True)
-            if yt_ws_bytes is not None:
-                (target / "utils" / "youtube_ws.enabled").write_bytes(yt_ws_bytes)
-            if gf_bytes is not None:
-                (target / "utils" / "game_filter.enabled").write_bytes(gf_bytes)
+                (target / "utils").mkdir(parents=True, exist_ok=True)
+                if yt_ws_bytes is not None:
+                    (target / "utils" / "youtube_ws.enabled").write_bytes(yt_ws_bytes)
+                if gf_bytes is not None:
+                    (target / "utils" / "game_filter.enabled").write_bytes(gf_bytes)
 
-            chk_dst = target / "utils" / "check_updates.enabled"
-            if chk_upd_was_enabled and chk_upd_bytes is not None:
-                chk_dst.write_bytes(chk_upd_bytes)
-            elif not chk_upd_was_enabled and chk_dst.exists():
-                chk_dst.unlink()
+                chk_dst = target / "utils" / "check_updates.enabled"
+                if chk_upd_was_enabled and chk_upd_bytes is not None:
+                    chk_dst.write_bytes(chk_upd_bytes)
+                elif not chk_upd_was_enabled and chk_dst.exists():
+                    chk_dst.unlink()
 
-            if vbs_bytes is not None:
-                (target / "Zapret Manager.vbs").write_bytes(vbs_bytes)
+                if vbs_bytes is not None:
+                    (target / "Zapret Manager.vbs").write_bytes(vbs_bytes)
 
-            # Preserve user's IPSet mode while keeping fresh release list in ipset-all.txt.backup
-            new_ipset_mode, _, _ = get_ipset_info(zdir)
-            ipset_file = target / "lists" / "ipset-all.txt"
-            ipset_backup = target / "lists" / "ipset-all.txt.backup"
-            if new_ipset_mode == "loaded" and ipset_file.is_file():
-                shutil.copy2(ipset_file, ipset_backup)
-            if prev_ipset_mode in ("none", "any", "loaded") and prev_ipset_mode != new_ipset_mode:
-                set_ipset_mode(zdir, prev_ipset_mode)
+                # Preserve user's IPSet mode while keeping fresh release list in ipset-all.txt.backup
+                new_ipset_mode, _, _ = get_ipset_info(zdir)
+                ipset_file = target / "lists" / "ipset-all.txt"
+                ipset_backup = target / "lists" / "ipset-all.txt.backup"
+                if new_ipset_mode == "loaded" and ipset_file.is_file():
+                    shutil.copy2(ipset_file, ipset_backup)
+                if prev_ipset_mode in ("none", "any", "loaded") and prev_ipset_mode != new_ipset_mode:
+                    set_ipset_mode(zdir, prev_ipset_mode)
 
-        except Exception as exc:
-            _emit("Ошибка записи — откат к предыдущей версии...")
-            for item in list(target.iterdir()):
-                if item.is_dir():
-                    shutil.rmtree(item, ignore_errors=True)
-                else:
+            except Exception as exc:
+                _emit("Ошибка записи — откат к предыдущей версии...")
+                for item in list(target.iterdir()):
+                    if item.is_dir():
+                        shutil.rmtree(item, ignore_errors=True)
+                    else:
+                        try:
+                            item.unlink()
+                        except OSError:
+                            pass
+                _restore_tree_best_effort(rollback_dir, target)
+                if manage_service and was_installed:
                     try:
-                        item.unlink()
-                    except OSError:
+                        resume_service()
+                    except Exception:
                         pass
-            shutil.copytree(rollback_dir, target, dirs_exist_ok=True)
-            return False, f"Обновление отменено (выполнен откат): {exc}"
+                return False, f"Обновление отменено (выполнен откат): {exc}"
+    finally:
+        shutil.rmtree(tmp_path, ignore_errors=True)
 
     new_ver = get_local_version(zdir)
     if manage_service and was_installed:
@@ -1963,16 +2300,13 @@ def download_and_update_zapret(
     if len(payload) < 1024 or not payload.startswith(b"PK"):
         return False, "Скачанный файл не является корректным ZIP-архивом."
 
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".zip") as tf:
-        tf.write(payload)
-        tmp_zip = Path(tf.name)
+    dl_stage = _create_secure_staging_dir(prefix="zapret_dl_")
+    tmp_zip = dl_stage / "release.zip"
     try:
+        tmp_zip.write_bytes(payload)
         return apply_zapret_archive(zdir, tmp_zip, status_cb=status_cb, manage_service=True)
     finally:
-        try:
-            tmp_zip.unlink()
-        except OSError:
-            pass
+        shutil.rmtree(dl_stage, ignore_errors=True)
 
 
 def check_github_updates(zdir: str) -> tuple[bool, str, Optional[str]]:
@@ -2163,15 +2497,21 @@ def run_quick_connectivity_test(zdir: str) -> list[ConnectivityResult]:
 
 
 def launch_ps1_tests(zdir: str) -> tuple[bool, str]:
-    ps_script = Path(zdir) / "utils" / "test zapret.ps1"
+    run_dir = zdir
+    if is_admin() and not _is_system_service_dir(zdir):
+        ok_sync, safe_zdir, err_sync = sync_zapret_to_system_service_dir(zdir)
+        if not ok_sync:
+            return False, err_sync
+        run_dir = safe_zdir
+    ps_script = Path(run_dir) / "utils" / "test zapret.ps1"
     if not ps_script.is_file():
         return False, f"Скрипт тестов не найден: {ps_script}"
     rc = ctypes.windll.shell32.ShellExecuteW(
         None,
         "runas" if not is_admin() else "open",
-        "powershell.exe",
+        _system_exe("powershell.exe"),
         f'-NoProfile -ExecutionPolicy Bypass -File "{ps_script}"',
-        zdir,
+        run_dir,
         1,
     )
     if rc > 32:
@@ -2399,77 +2739,89 @@ def benchmark_strategies(
     for dom in user_domains[:2]:
         targets.append((dom, f"https://{dom}"))
 
-    was_running = query_service_state("zapret") == "RUNNING"
-    if was_running or get_winws_pids():
-        pause_service()
-        time.sleep(0.4)
-
-    bin_dir = Path(zdir) / "bin"
-    bin_exe = bin_dir / "winws2.exe"
+    was_running = False
     results: list[StrategyBenchResult] = []
     total = len(strategies)
 
-    try:
-        for idx, bat_name in enumerate(strategies):
-            if cancel_event.is_set():
-                break
+    with _SERVICE_LOCK:
+        was_running = query_service_state("zapret") == "RUNNING"
+        if was_running or get_winws_pids():
+            pause_service()
+            time.sleep(0.4)
 
-            try:
-                raw_args = parse_strategy_bat(zdir, bat_name)
-                proc = subprocess.Popen(
-                    f'"{bin_exe}" {raw_args}',
-                    cwd=str(bin_dir),
-                    creationflags=CREATE_NO_WINDOW,
-                )
-            except Exception as exc:
-                res = StrategyBenchResult(bat_name, 0, len(targets), 0, f"Ошибка запуска: {exc}")
+        if not _is_system_service_dir(zdir):
+            ok_sync, run_zdir, err_sync = sync_zapret_to_system_service_dir(zdir)
+            if not ok_sync:
+                if was_running:
+                    resume_service()
+                return False, [], err_sync
+        else:
+            run_zdir = str(Path(zdir).resolve())
+
+        bin_dir = Path(run_zdir) / "bin"
+        bin_exe = bin_dir / "winws2.exe"
+
+        try:
+            for idx, bat_name in enumerate(strategies):
+                if cancel_event.is_set():
+                    break
+
+                try:
+                    raw_args = parse_strategy_bat(run_zdir, bat_name)
+                    proc = subprocess.Popen(
+                        f'"{bin_exe}" {raw_args}',
+                        cwd=str(bin_dir),
+                        creationflags=CREATE_NO_WINDOW,
+                    )
+                except Exception as exc:
+                    res = StrategyBenchResult(bat_name, 0, len(targets), 0, f"Ошибка запуска: {exc}")
+                    results.append(res)
+                    if on_result:
+                        on_result(idx + 1, total, res)
+                    continue
+
+                try:
+                    time.sleep(0.9)
+                    if proc.poll() is not None:
+                        res = StrategyBenchResult(bat_name, 0, len(targets), 0, "winws2.exe завершился сразу")
+                    else:
+                        ok_times: list[float] = []
+                        failed_names: list[str] = []
+                        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+                            futs = {pool.submit(_probe_url_quick, u): name for name, u in targets}
+                            for fut in as_completed(futs):
+                                t_name = futs[fut]
+                                ok_p, sec = fut.result()
+                                if ok_p:
+                                    ok_times.append(sec)
+                                else:
+                                    failed_names.append(t_name)
+                        avg_ms = int(round((sum(ok_times) / len(ok_times)) * 1000)) if ok_times else 0
+                        det = (
+                            "Все цели доступны"
+                            if not failed_names
+                            else f"Не ответили: {', '.join(sorted(failed_names))}"
+                        )
+                        res = StrategyBenchResult(bat_name, len(ok_times), len(targets), avg_ms, det)
+                finally:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.5)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    time.sleep(0.25)
+
                 results.append(res)
                 if on_result:
                     on_result(idx + 1, total, res)
-                continue
-
-            try:
-                time.sleep(0.9)
-                if proc.poll() is not None:
-                    res = StrategyBenchResult(bat_name, 0, len(targets), 0, "winws2.exe завершился сразу")
-                else:
-                    ok_times: list[float] = []
-                    failed_names: list[str] = []
-                    with ThreadPoolExecutor(max_workers=len(targets)) as pool:
-                        futs = {pool.submit(_probe_url_quick, u): name for name, u in targets}
-                        for fut in as_completed(futs):
-                            t_name = futs[fut]
-                            ok_p, sec = fut.result()
-                            if ok_p:
-                                ok_times.append(sec)
-                            else:
-                                failed_names.append(t_name)
-                    avg_ms = int(round((sum(ok_times) / len(ok_times)) * 1000)) if ok_times else 0
-                    det = (
-                        "Все цели доступны"
-                        if not failed_names
-                        else f"Не ответили: {', '.join(sorted(failed_names))}"
-                    )
-                    res = StrategyBenchResult(bat_name, len(ok_times), len(targets), avg_ms, det)
-            finally:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=1.5)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                time.sleep(0.25)
-
-            results.append(res)
-            if on_result:
-                on_result(idx + 1, total, res)
-    finally:
-        for pname in ("winws.exe", "winws2.exe"):
-            _run_cmd(["taskkill.exe", "/IM", pname, "/F"], timeout=6, encoding="oem")
-        if was_running:
-            resume_service()
+        finally:
+            for pname in ("winws.exe", "winws2.exe"):
+                _run_cmd(["taskkill.exe", "/IM", pname, "/F"], timeout=6, encoding="oem")
+            if was_running:
+                resume_service()
 
     ranked = rank_strategy_results(results)
     if cancel_event.is_set():
@@ -2671,9 +3023,10 @@ def build_self_update_command(
     app_dir: Path,
     current_pid: int,
     staging_root: Path,
+    log_file: Optional[Path] = None,
 ) -> list[str]:
-    return [
-        "powershell.exe",
+    cmd = [
+        _system_exe("powershell.exe"),
         "-NoProfile",
         "-ExecutionPolicy",
         "Bypass",
@@ -2688,6 +3041,9 @@ def build_self_update_command(
         "-StageDir",
         str(staging_root),
     ]
+    if log_file is not None:
+        cmd.extend(["-LogFile", str(log_file)])
+    return cmd
 
 
 def download_and_launch_app_update(rel: AppReleaseInfo) -> tuple[bool, bool, str]:
@@ -2710,7 +3066,10 @@ def download_and_launch_app_update(rel: AppReleaseInfo) -> tuple[bool, bool, str
 
     pid = os.getpid()
     ver_tag = re.sub(r"[^0-9A-Za-z._-]", "_", rel.remote_version or "latest")
-    staging_root = Path(tempfile.mkdtemp(prefix=f"ZapretManager_upd_{ver_tag}_"))
+    try:
+        staging_root = _create_secure_staging_dir(prefix=f"ZapretManager_upd_{ver_tag}_")
+    except Exception as exc:
+        return False, False, f"Не удалось создать защищённую папку обновления: {exc}"
     zip_path = staging_root / "release.zip"
 
     try:
@@ -2743,10 +3102,26 @@ def download_and_launch_app_update(rel: AppReleaseInfo) -> tuple[bool, bool, str
     script_path = staging_root / "apply_update.ps1"
     script_path.write_text(generate_self_update_script(), encoding="utf-8-sig")
 
+    log_file: Optional[Path] = None
+    try:
+        if is_admin():
+            logs_dir = _ensure_admin_private_dir(SAFE_LOGS_DIR, allow_users_rx=True)
+            log_file = logs_dir / "last_update.log"
+    except Exception:
+        log_file = None
+
+    safe_cwd = os.environ.get("SystemRoot", r"C:\Windows")
     try:
         subprocess.Popen(
-            build_self_update_command(script_path, payload_dir, app_dir, pid, staging_root),
-            cwd=str(Path(tempfile.gettempdir())),
+            build_self_update_command(
+                script_path,
+                payload_dir,
+                app_dir,
+                pid,
+                staging_root,
+                log_file=log_file,
+            ),
+            cwd=safe_cwd,
             creationflags=CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,

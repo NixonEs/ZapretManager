@@ -1,24 +1,106 @@
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes as wintypes
 import hmac
 import json
 import os
 import socket
+import subprocess
 import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Callable, Optional
 
+from .config import SAFE_RUN_DIR
+
 _ERROR_ACCESS_DENIED = 5
 _ERROR_ALREADY_EXISTS = 183
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
+_CREATE_NO_WINDOW = 0x08000000
 DEFAULT_MUTEX_NAME = r"Local\ZapretManager_SingleInstance_v1"
-DEFAULT_STATE_FILE = Path(tempfile.gettempdir()) / "ZapretManager_instance.json"
+
+_K32 = None
 
 
 def _kernel32():
-    return ctypes.WinDLL("kernel32", use_last_error=True)
+    global _K32
+    if _K32 is None:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        k32.GetFileAttributesW.argtypes = [wintypes.LPCWSTR]
+        k32.GetFileAttributesW.restype = wintypes.DWORD
+        _K32 = k32
+    return _K32
+
+
+def _is_admin_process() -> bool:
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _is_reparse_point(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    try:
+        attrs = int(_kernel32().GetFileAttributesW(str(path)))
+        if attrs != _INVALID_FILE_ATTRIBUTES and (attrs & _FILE_ATTRIBUTE_REPARSE_POINT):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _has_unsafe_reparse(path: Path) -> bool:
+    for p in (path, path.parent):
+        if p.exists() and _is_reparse_point(p):
+            return True
+    return False
+
+
+def _ensure_run_dir_acl(run_dir: Path) -> None:
+    if not _is_admin_process() or _is_reparse_point(run_dir):
+        return
+    icacls = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "icacls.exe"
+    try:
+        subprocess.run(
+            [
+                str(icacls),
+                str(run_dir),
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)F",
+                "/grant:r",
+                "*S-1-5-32-544:(OI)(CI)F",
+                "/grant:r",
+                "*S-1-5-32-545:(OI)(CI)RX",
+            ],
+            capture_output=True,
+            timeout=10,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+    except Exception:
+        pass
+
+
+def _default_state_file() -> Path:
+    if _is_admin_process():
+        return SAFE_RUN_DIR / "instance.json"
+    base = Path(os.environ.get("LOCALAPPDATA", tempfile.gettempdir()))
+    return base / "Zapret2Manager" / "run" / "instance.json"
+
+
+DEFAULT_STATE_FILE = _default_state_file()
 
 
 class SingleInstanceGuard:
@@ -27,10 +109,11 @@ class SingleInstanceGuard:
     def __init__(
         self,
         mutex_name: str = DEFAULT_MUTEX_NAME,
-        state_file: Path = DEFAULT_STATE_FILE,
+        state_file: Optional[Path] = None,
     ) -> None:
         self.mutex_name = mutex_name
-        self.state_file = state_file
+        self._custom_state_file = state_file is not None
+        self.state_file = state_file if state_file is not None else _default_state_file()
         self._mutex_handle: Optional[int] = None
         self._sock: Optional[socket.socket] = None
         self._stop_ev = threading.Event()
@@ -74,11 +157,26 @@ class SingleInstanceGuard:
         self._stop_ev.clear()
 
         try:
-            self.state_file.parent.mkdir(parents=True, exist_ok=True)
-            self.state_file.write_text(
-                json.dumps({"port": port, "token": self._token, "pid": os.getpid()}),
-                encoding="utf-8",
-            )
+            if not _has_unsafe_reparse(self.state_file):
+                self.state_file.parent.mkdir(parents=True, exist_ok=True)
+                if not self._custom_state_file and _is_admin_process():
+                    _ensure_run_dir_acl(self.state_file.parent)
+                if not _has_unsafe_reparse(self.state_file):
+                    fd, tmp_name = tempfile.mkstemp(
+                        prefix=".inst_",
+                        suffix=".tmp",
+                        dir=str(self.state_file.parent),
+                    )
+                    try:
+                        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                            fp.write(json.dumps({"port": port, "token": self._token, "pid": os.getpid()}))
+                        os.replace(tmp_name, self.state_file)
+                    except Exception:
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                        raise
         except OSError:
             pass
 
@@ -109,18 +207,24 @@ class SingleInstanceGuard:
         return True
 
     def notify_existing(self, retries: int = 6, delay: float = 0.25) -> bool:
+        candidates = [self.state_file]
+        if not self._custom_state_file:
+            elevated_state = SAFE_RUN_DIR / "instance.json"
+            if elevated_state != self.state_file:
+                candidates.insert(0, elevated_state)
         for _ in range(max(1, retries)):
-            if self.state_file.is_file():
-                try:
-                    info = json.loads(self.state_file.read_text(encoding="utf-8"))
-                    port = int(info.get("port", 0))
-                    token = str(info.get("token", "")).strip()
-                    if 1 <= port <= 65535 and token:
-                        with socket.create_connection(("127.0.0.1", port), timeout=1.0) as conn:
-                            conn.sendall(f"WAKE {token}\n".encode("utf-8"))
-                        return True
-                except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                    pass
+            for cand in candidates:
+                if cand.is_file() and not _has_unsafe_reparse(cand):
+                    try:
+                        info = json.loads(cand.read_text(encoding="utf-8"))
+                        port = int(info.get("port", 0))
+                        token = str(info.get("token", "")).strip()
+                        if 1 <= port <= 65535 and token:
+                            with socket.create_connection(("127.0.0.1", port), timeout=1.0) as conn:
+                                conn.sendall(f"WAKE {token}\n".encode("utf-8"))
+                            return True
+                    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                        pass
             time.sleep(delay)
         return False
 
@@ -136,7 +240,7 @@ class SingleInstanceGuard:
             self._thread.join(timeout=1.0)
         self._thread = None
 
-        if self.state_file.is_file():
+        if self.state_file.is_file() and not _has_unsafe_reparse(self.state_file):
             try:
                 info = json.loads(self.state_file.read_text(encoding="utf-8"))
                 if int(info.get("pid", -1)) == os.getpid():

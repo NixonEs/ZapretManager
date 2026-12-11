@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import copy
+import ctypes
+import ctypes.wintypes as wintypes
 import ipaddress
 import json
 import os
@@ -205,14 +207,180 @@ def build_tg_proxy_url(cfg: dict[str, Any]) -> str:
     return f"tg://proxy?server={host}&port={port}&secret=dd{secret}"
 
 
+class _STARTUPINFOW(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("lpReserved", wintypes.LPWSTR),
+        ("lpDesktop", wintypes.LPWSTR),
+        ("lpTitle", wintypes.LPWSTR),
+        ("dwX", wintypes.DWORD),
+        ("dwY", wintypes.DWORD),
+        ("dwXSize", wintypes.DWORD),
+        ("dwYSize", wintypes.DWORD),
+        ("dwXCountChars", wintypes.DWORD),
+        ("dwYCountChars", wintypes.DWORD),
+        ("dwFillAttribute", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("wShowWindow", wintypes.WORD),
+        ("cbReserved2", wintypes.WORD),
+        ("lpReserved2", wintypes.LPVOID),
+        ("hStdInput", wintypes.HANDLE),
+        ("hStdOutput", wintypes.HANDLE),
+        ("hStdError", wintypes.HANDLE),
+    ]
+
+
+class _PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("hProcess", wintypes.HANDLE),
+        ("hThread", wintypes.HANDLE),
+        ("dwProcessId", wintypes.DWORD),
+        ("dwThreadId", wintypes.DWORD),
+    ]
+
+
+def _find_explorer_pid() -> int:
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetShellWindow.argtypes = []
+    user32.GetShellWindow.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+    hwnd = user32.GetShellWindow()
+    if hwnd:
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value:
+            return int(pid.value)
+
+    for proc in psutil.process_iter(["pid", "name"]):
+        try:
+            if (proc.info.get("name") or "").lower() == "explorer.exe":
+                return int(proc.info["pid"])
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return 0
+
+
+def _launch_unelevated(
+    exe_path: str,
+    cmd_line: Optional[str] = None,
+    cwd: Optional[str] = None,
+    creation_flags: int = 0,
+) -> tuple[bool, str]:
+    """Launch a binary using the desktop Explorer medium-IL token instead of Admin."""
+    shell_pid = _find_explorer_pid()
+    if not shell_pid:
+        return False, "Не найден процесс explorer.exe для понижения привилегий."
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    adv.OpenProcessToken.restype = wintypes.BOOL
+    adv.DuplicateTokenEx.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    adv.DuplicateTokenEx.restype = wintypes.BOOL
+    adv.CreateProcessWithTokenW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPCWSTR,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.LPCWSTR,
+        ctypes.POINTER(_STARTUPINFOW),
+        ctypes.POINTER(_PROCESS_INFORMATION),
+    ]
+    adv.CreateProcessWithTokenW.restype = wintypes.BOOL
+
+    h_shell = wintypes.HANDLE()
+    h_token = wintypes.HANDLE()
+    h_primary = wintypes.HANDLE()
+    pi = _PROCESS_INFORMATION()
+
+    try:
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        TOKEN_DUPLICATE = 0x0002
+        TOKEN_QUERY = 0x0008
+        MAXIMUM_ALLOWED = 0x02000000
+        SECURITY_IMPERSONATION = 2
+        TOKEN_PRIMARY = 1
+
+        h_shell = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, shell_pid)
+        if not h_shell:
+            return False, f"OpenProcess(explorer.exe) error={ctypes.get_last_error()}"
+
+        if not adv.OpenProcessToken(h_shell, TOKEN_DUPLICATE | TOKEN_QUERY, ctypes.byref(h_token)):
+            return False, f"OpenProcessToken error={ctypes.get_last_error()}"
+
+        if not adv.DuplicateTokenEx(
+            h_token,
+            MAXIMUM_ALLOWED,
+            None,
+            SECURITY_IMPERSONATION,
+            TOKEN_PRIMARY,
+            ctypes.byref(h_primary),
+        ):
+            return False, f"DuplicateTokenEx error={ctypes.get_last_error()}"
+
+        si = _STARTUPINFOW()
+        si.cb = ctypes.sizeof(_STARTUPINFOW)
+        cmd_buf = ctypes.create_unicode_buffer(cmd_line) if cmd_line else None
+        ok = adv.CreateProcessWithTokenW(
+            h_primary,
+            0,
+            exe_path,
+            cmd_buf,
+            creation_flags,
+            None,
+            cwd,
+            ctypes.byref(si),
+            ctypes.byref(pi),
+        )
+        if not ok:
+            return False, f"CreateProcessWithTokenW error={ctypes.get_last_error()}"
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
+    finally:
+        for h in (pi.hThread, pi.hProcess, h_primary, h_token, h_shell):
+            if h:
+                try:
+                    k32.CloseHandle(h)
+                except Exception:
+                    pass
+
+
 def open_in_telegram(cfg: dict[str, Any]) -> tuple[bool, str]:
     url = build_tg_proxy_url(cfg)
+    if any(ch in url for ch in ('"', "\r", "\n", "\x00")):
+        return False, "Некорректные символы в ссылке подключения."
     host = str(cfg.get("host", "127.0.0.1")).strip() or "127.0.0.1"
     if host in ("0.0.0.0", "::", "::0"):
         host = "127.0.0.1"
     port = int(cfg.get("port", 1443))
     try:
-        os.startfile(url)
+        if bk.is_admin():
+            explorer_exe = bk._system_exe("explorer.exe")
+            ok_launch, err_launch = _launch_unelevated(
+                explorer_exe,
+                cmd_line=f'"{explorer_exe}" "{url}"',
+            )
+            if not ok_launch:
+                raise OSError(err_launch)
+        else:
+            os.startfile(url)
         return True, f"Открыта ссылка подключения в Telegram ({host}:{port}, secret скрыт)."
     except Exception as exc:
         return False, f"Не удалось открыть Telegram ({exc}). Нажмите «Скопировать ссылку» и вставьте её себе в «Избранное»."
@@ -400,6 +568,9 @@ def get_tg_status(exe_path: str) -> TgProxyStatus:
 def start_tg_proxy(exe_path: str) -> tuple[bool, str]:
     if not exe_path or not Path(exe_path).is_file():
         return False, "Файл TgWsProxy_windows.exe не найден."
+    exe_file = Path(exe_path)
+    if exe_file.suffix.lower() != ".exe" or bk._is_reparse_point(exe_file) or bk._is_reparse_point(exe_file.parent):
+        return False, "Небезопасный путь к исполняемому файлу TG WS Proxy."
 
     if get_tg_pids():
         return True, "TG WS Proxy уже запущен."
@@ -415,15 +586,23 @@ def start_tg_proxy(exe_path: str) -> tuple[bool, str]:
             except OSError:
                 pass
 
-    try:
-        subprocess.Popen(
-            [exe_path],
-            cwd=str(Path(exe_path).parent),
-            creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
-            close_fds=True,
-        )
-    except Exception as exc:
-        return False, f"Не удалось запустить TG WS Proxy: {exc}"
+    resolved_exe = str(exe_file.resolve())
+    exe_dir = str(exe_file.resolve().parent)
+    flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    if bk.is_admin():
+        ok_de, err_de = _launch_unelevated(resolved_exe, cwd=exe_dir, creation_flags=flags)
+        if not ok_de:
+            return False, f"Не удалось запустить TG WS Proxy без прав администратора: {err_de}"
+    else:
+        try:
+            subprocess.Popen(
+                [resolved_exe],
+                cwd=exe_dir,
+                creationflags=flags,
+                close_fds=True,
+            )
+        except Exception as exc:
+            return False, f"Не удалось запустить TG WS Proxy: {exc}"
 
     cfg = load_tg_config()
     host = str(cfg.get("host", "127.0.0.1"))

@@ -27,22 +27,6 @@ BUNDLED_ZAPRET_DIR = APP_DIR / "zapret"
 BUNDLED_TG_PROXY_DIR = APP_DIR / "tg-proxy"
 ZIP_PATH = DIST_DIR / f"ZapretManager-v{APP_VERSION}-portable.zip"
 SHA256_PATH = DIST_DIR / "SHA256SUMS.txt"
-LEGACY_ZIPS = (
-    DIST_DIR / "ZapretManager-v2.0-portable.zip",
-    DIST_DIR / "ZapretManager-v1.0.0-portable.zip",
-    DIST_DIR / "ZapretManager-v1.1.0-portable.zip",
-    DIST_DIR / "ZapretManager-v1.2.0-portable.zip",
-    DIST_DIR / "ZapretManager-v1.3.0-portable.zip",
-    DIST_DIR / "ZapretManager-v2.0.0-portable.zip",
-    DIST_DIR / "ZapretManager-v2.0.1-portable.zip",
-    DIST_DIR / "ZapretManager-v2.0.2-portable.zip",
-    DIST_DIR / "ZapretManager-v2.0.3-portable.zip",
-    DIST_DIR / "ZapretManager-v2.0.4-portable.zip",
-    DIST_DIR / "ZapretManager-v2.0.5-portable.zip",
-    DIST_DIR / "ZapretManager-v2.0.6-portable.zip",
-    DIST_DIR / "ZapretManager-v2.0.7-portable.zip",
-    DIST_DIR / "ZapretManager-v2.0.8-portable.zip",
-)
 ALLOWED_TEMPLATE_LINES = {
     "list-exclude-user.txt": {
         "rutube.ru",
@@ -331,8 +315,8 @@ def build() -> None:
     verify_privacy(APP_DIR)
 
     DIST_DIR.mkdir(parents=True, exist_ok=True)
-    for old_zip in LEGACY_ZIPS:
-        if old_zip.exists() and old_zip != ZIP_PATH:
+    for old_zip in DIST_DIR.glob("ZapretManager-v*-portable.zip"):
+        if old_zip != ZIP_PATH:
             old_zip.unlink()
     if ZIP_PATH.exists():
         ZIP_PATH.unlink()

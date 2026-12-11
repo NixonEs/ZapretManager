@@ -356,7 +356,7 @@ class TestBackend(unittest.TestCase):
                 self.assertEqual(Path(cfg_mod.detect_tg_proxy_exe()).resolve(), bundled_exe.resolve())
 
     def test_v120_benchmark_helpers_and_sanitized_report(self) -> None:
-        self.assertEqual(APP_VERSION, "2.1.0")
+        self.assertEqual(APP_VERSION, "2.1.1")
 
         quick = bk.select_benchmark_strategies(ZDIR, full=False)
         full = bk.select_benchmark_strategies(ZDIR, full=True)
@@ -383,7 +383,7 @@ class TestBackend(unittest.TestCase):
             diag_items=[bk.DiagnosticItem("bfe", "BFE", "ok", "Running")],
             test_results=[bk.ConnectivityResult("YouTube", "https://www.youtube.com", "200", 0.5, True, "Доступен")],
         )
-        self.assertIn("ZapretManager v2.1.0 Report", report)
+        self.assertIn(f"ZapretManager v{APP_VERSION} Report", report)
         self.assertIn("TG WS Proxy:", report)
         self.assertIn("YouTube: HTTP 200", report)
         self.assertNotIn(str(Path.home()), report)
@@ -436,11 +436,13 @@ class TestBackend(unittest.TestCase):
             self.assertIn("Start-Process", script)
             self.assertIn("-WindowStyle Normal", script)
             self.assertIn("'--wait-instance'", script)
-            self.assertIn("ZapretManager_last_update.log", script)
+            self.assertIn("Assert-NotReparsePoint", script)
+            self.assertIn("$LogFile", script)
             cmd = bk.build_self_update_command(
                 stage_ok / "apply_update.ps1", payload_dir, tmp_p / "app", 12345, stage_ok
             )
-            self.assertEqual(cmd[0].lower(), "powershell.exe")
+            self.assertEqual(Path(cmd[0]).name.lower(), "powershell.exe")
+            self.assertTrue(os.path.isabs(cmd[0]))
             self.assertIn("12345", cmd)
 
             bad_zip = tmp_p / "bad.zip"
@@ -557,8 +559,9 @@ class TestBackend(unittest.TestCase):
             flags = popen_kw.get("creationflags", 0)
             self.assertEqual(flags & bk.DETACHED_PROCESS, 0)
             self.assertNotEqual(flags & bk.CREATE_NO_WINDOW, 0)
-            self.assertEqual(Path(popen_kw["cwd"]).resolve(), Path(tempfile.gettempdir()).resolve())
-            stage_created = Path(popen_mock.call_args[0][0][-1])
+            self.assertEqual(Path(popen_kw["cwd"]).resolve(), Path(os.environ.get("SystemRoot", r"C:\Windows")).resolve())
+            popen_args = popen_mock.call_args[0][0]
+            stage_created = Path(popen_args[popen_args.index("-StageDir") + 1])
             shutil.rmtree(stage_created, ignore_errors=True)
 
         # 5. Injection-free parameterized PowerShell self-updater
@@ -593,12 +596,22 @@ class TestBackend(unittest.TestCase):
         ok_f, _ = bk.replace_active_fake(ZDIR, "discord", "..\\winws2")
         self.assertFalse(ok_f)
 
-        # 8. TG WS Proxy secret redaction and host validation
+        # 8. TG WS Proxy secret redaction, host validation, and admin de-elevation
         sec = "0123456789abcdef0123456789abcdef"
-        with mock.patch.object(tg.os, "startfile", return_value=None):
+        with mock.patch.object(bk, "is_admin", return_value=False), mock.patch.object(
+            tg.os, "startfile", return_value=None
+        ):
             ok_tg, msg_tg = tg.open_in_telegram({"host": "127.0.0.1", "port": 1443, "secret": sec})
             self.assertTrue(ok_tg)
             self.assertNotIn(sec, msg_tg)
+        with mock.patch.object(bk, "is_admin", return_value=True), mock.patch.object(
+            tg, "_launch_unelevated", return_value=(True, "")
+        ) as de_mock, mock.patch.object(tg.os, "startfile") as sf_mock:
+            ok_tg_adm, msg_tg_adm = tg.open_in_telegram({"host": "127.0.0.1", "port": 1443, "secret": sec})
+            self.assertTrue(ok_tg_adm)
+            self.assertNotIn(sec, msg_tg_adm)
+            de_mock.assert_called_once()
+            sf_mock.assert_not_called()
         with tempfile.TemporaryDirectory() as tmp:
             bad_cfg = tg.default_tg_config()
             bad_cfg["host"] = "127.0.0.1&x=1"
@@ -620,14 +633,16 @@ class TestBackend(unittest.TestCase):
                 self.assertTrue(ok_acl)
                 self.assertEqual(run_mock.call_count, 4)
                 step1_bin = run_mock.call_args_list[0][0][0]
-                self.assertEqual(step1_bin[0].lower(), "icacls.exe")
+                self.assertEqual(Path(step1_bin[0]).name.lower(), "icacls.exe")
+                self.assertTrue(os.path.isabs(step1_bin[0]))
                 self.assertIn("*S-1-5-18:(OI)(CI)F", step1_bin)
                 self.assertIn("*S-1-5-32-544:(OI)(CI)F", step1_bin)
                 self.assertIn("*S-1-5-32-545:(OI)(CI)RX", step1_bin)
                 self.assertNotIn("/T", step1_bin)
 
                 step2_bin = run_mock.call_args_list[1][0][0]
-                self.assertEqual(step2_bin[0].lower(), "icacls.exe")
+                self.assertEqual(Path(step2_bin[0]).name.lower(), "icacls.exe")
+                self.assertTrue(os.path.isabs(step2_bin[0]))
                 self.assertTrue(step2_bin[1].endswith("*"))
                 self.assertIn("/reset", step2_bin)
                 self.assertIn("/T", step2_bin)
@@ -689,7 +704,7 @@ class TestBackend(unittest.TestCase):
                 repaired_sys, sys_msg = bk.repair_broken_service_file_acls(str(t_zap))
                 self.assertTrue(repaired_sys)
                 self.assertEqual(sys_msg, "fixed")
-                hard_mock.assert_called_once_with(str(t_zap), whole_dir=False)
+                hard_mock.assert_called_once_with(str(t_zap), whole_dir=True)
 
     def test_v130_config_ui_state_persistence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -835,6 +850,228 @@ class TestBackend(unittest.TestCase):
             cfg_mod.save_config(c1, cfg_p)
             c2 = cfg_mod.load_config(cfg_p)
             self.assertFalse(c2.live_metrics_enabled)
+
+    def test_v211_critical_audit_fixes(self) -> None:
+        import ctypes.wintypes as wintypes
+        import subprocess
+        from zapret_gui import single_instance as si
+
+        # #3: Absolute System32 paths for elevated OS utilities
+        for exe_name in ("sc.exe", "icacls.exe", "net", "netsh", "taskkill.exe", "curl.exe", "explorer.exe"):
+            resolved = Path(bk._system_exe(exe_name))
+            self.assertTrue(resolved.is_absolute(), exe_name)
+            self.assertEqual(resolved.parent.name.lower(), "system32")
+        ps_resolved = Path(bk._system_exe("powershell.exe"))
+        self.assertTrue(ps_resolved.is_absolute())
+        self.assertIn("windowspowershell", str(ps_resolved).lower())
+        self.assertTrue(os.path.isabs(bk._resolve_cmd_args(["sc.exe", "query", "zapret"])[0]))
+
+        # #8: Explicit 64-bit HANDLE types in SingleInstanceGuard
+        k32 = si._kernel32()
+        self.assertEqual(k32.CreateMutexW.restype, wintypes.HANDLE)
+        self.assertEqual(k32.CreateMutexW.argtypes, [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR])
+        self.assertEqual(k32.CloseHandle.argtypes, [wintypes.HANDLE])
+        self.assertEqual(k32.CloseHandle.restype, wintypes.BOOL)
+
+        # #1: SingleInstanceGuard defaults outside %TEMP% and rejects reparse points
+        with mock.patch.object(si, "_is_admin_process", return_value=True):
+            self.assertEqual(si._default_state_file(), cfg_mod.SAFE_RUN_DIR / "instance.json")
+        with mock.patch.object(si, "_is_admin_process", return_value=False):
+            non_adm = si._default_state_file()
+            self.assertEqual(non_adm.name, "instance.json")
+            self.assertEqual(non_adm.parent.name, "run")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_sf = Path(tmp) / "inst.json"
+            guard = si.SingleInstanceGuard(state_file=fake_sf)
+            with mock.patch.object(si, "_has_unsafe_reparse", return_value=True):
+                guard.start_listener(lambda: None)
+                self.assertFalse(fake_sf.exists())
+                guard.release()
+
+        # #2: install_service isolates portable zapret into ProgramData with whole_dir=True ACLs
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            src_zap = tmp_p / "portable_zapret"
+            sys_zap = tmp_p / "ProgramData" / "Zapret2Manager" / "zapret"
+            (src_zap / "bin").mkdir(parents=True)
+            (src_zap / "lua").mkdir()
+            (src_zap / "lists").mkdir()
+            (src_zap / "utils").mkdir()
+            (src_zap / "bin" / "winws2.exe").write_bytes(b"MZ")
+            (src_zap / "service.bat").write_text('set "LOCAL_VERSION=2.0.0"\n', encoding="utf-8")
+            (src_zap / "general.bat").write_text(
+                'start "zapret: general" /min "%~dp0bin\\winws2.exe" --wf-tcp=443 ^\n--lua-init=@"%~dp0lua\\test.lua"\n',
+                encoding="utf-8",
+            )
+            fake_winreg_key = mock.MagicMock()
+            fake_winreg_key.__enter__ = mock.Mock(return_value=fake_winreg_key)
+            fake_winreg_key.__exit__ = mock.Mock(return_value=False)
+
+            state_seq = iter(["STOPPED", "RUNNING"])
+            def _sc_query(name: str) -> str:
+                return next(state_seq, "RUNNING")
+
+            created_cmds: list[list[str]] = []
+            def _fake_run(args: list[str], **_kw):
+                created_cmds.append(args)
+                return (0, "ok", "")
+
+            with mock.patch.object(bk, "SAFE_SYSTEM_ZAPRET_DIR", sys_zap), mock.patch.object(
+                bk, "SAFE_PROGRAM_DATA_DIR", sys_zap.parent
+            ), mock.patch.object(bk, "is_admin", return_value=True), mock.patch.object(
+                bk, "_ensure_admin_private_dir", side_effect=lambda p, **_kw: p.mkdir(parents=True, exist_ok=True) or p
+            ), mock.patch.object(
+                bk, "harden_service_directory_acl", return_value=(True, "ok")
+            ) as acl_mock, mock.patch.object(
+                bk, "_is_system_service_dir", side_effect=lambda d: str(sys_zap.resolve()).lower() in str(Path(d).resolve()).lower()
+            ), mock.patch.object(
+                bk, "_run_cmd", side_effect=_fake_run
+            ), mock.patch.object(
+                bk, "query_service_state", side_effect=_sc_query
+            ), mock.patch.object(
+                bk, "get_winws_pids", return_value=[]
+            ), mock.patch.object(
+                bk.winreg, "CreateKey", return_value=fake_winreg_key
+            ), mock.patch.object(bk.winreg, "SetValueEx"):
+                ok_inst, msg_inst = bk.install_service(str(src_zap), "general.bat")
+                self.assertTrue(ok_inst, msg_inst)
+                acl_mock.assert_called_once_with(str(sys_zap.resolve()), whole_dir=True)
+                create_call = next(c for c in created_cmds if len(c) > 2 and c[1] == "create")
+                bin_arg = create_call[create_call.index("binPath=") + 1]
+                self.assertIn(str(sys_zap.resolve()), bin_arg)
+                self.assertNotIn(str(src_zap.resolve()), bin_arg)
+
+        # #4: start_tg_proxy de-elevates when admin; detect_tg_proxy_exe ignores Downloads
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_exe = Path(tmp) / "TgWsProxy_windows.exe"
+            fake_exe.write_bytes(b"MZ")
+            with mock.patch.object(bk, "is_admin", return_value=True), mock.patch.object(
+                tg, "get_tg_pids", side_effect=[[], [(4321, str(fake_exe))]]
+            ), mock.patch.object(
+                tg, "_launch_unelevated", return_value=(True, "")
+            ) as de_mock, mock.patch.object(tg.subprocess, "Popen") as popen_mock, mock.patch.object(
+                tg, "check_port_listening", return_value=True
+            ), mock.patch.object(tg, "TG_CONFIG_FILE", Path(tmp) / "tg.json"), mock.patch.object(
+                tg, "TG_APPDATA_DIR", Path(tmp)
+            ):
+                (Path(tmp) / "tg.json").write_text('{"host":"127.0.0.1","port":1443}', encoding="utf-8")
+                ok_start, _ = tg.start_tg_proxy(str(fake_exe))
+                self.assertTrue(ok_start)
+                de_mock.assert_called_once()
+                popen_mock.assert_not_called()
+
+        with tempfile.TemporaryDirectory() as fake_home:
+            dl_dir = Path(fake_home) / "Downloads"
+            dl_dir.mkdir()
+            (dl_dir / "TgWsProxy_windows.exe").write_bytes(b"MZ")
+            with mock.patch.object(cfg_mod, "get_bundled_tg_proxy_exe", return_value=None), mock.patch.object(
+                cfg_mod, "get_app_dir", return_value=Path(fake_home) / "no_app"
+            ), mock.patch.object(cfg_mod.Path, "home", return_value=Path(fake_home)), mock.patch.object(
+                cfg_mod.winreg, "OpenKey", side_effect=FileNotFoundError()
+            ):
+                self.assertEqual(cfg_mod.detect_tg_proxy_exe(), "")
+
+        # #7: Real PowerShell SELF_UPDATE_PS1_SCRIPT preserves & restores backup on copy failure
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            app_dir = tmp_p / "app"
+            stage_dir = tmp_p / "stage"
+            payload_dir = stage_dir / "payload"
+            logs_dir = tmp_p / "logs"
+            (app_dir / "_internal").mkdir(parents=True)
+            (app_dir / "_internal" / "old.txt").write_text("OLD_INTERNAL", encoding="utf-8")
+            (app_dir / "ZapretManager.exe").write_bytes(b"OLD_EXE")
+            (payload_dir / "_internal").mkdir(parents=True)
+            (payload_dir / "_internal" / "new.txt").write_text("NEW_INTERNAL", encoding="utf-8")
+            # Intentionally omit payload_dir/ZapretManager.exe to trigger failure after _internal copy
+            script_p = stage_dir / "apply.ps1"
+            script_p.write_text(bk.generate_self_update_script(), encoding="utf-8-sig")
+            log_p = logs_dir / "upd.log"
+            cmd = bk.build_self_update_command(
+                script_p, payload_dir, app_dir, 999999, stage_dir, log_file=log_p
+            )
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertTrue((app_dir / "_internal" / "old.txt").is_file())
+            self.assertFalse((app_dir / "_internal" / "new.txt").exists())
+            self.assertEqual((app_dir / "ZapretManager.exe").read_bytes(), b"OLD_EXE")
+            self.assertFalse((app_dir / "_internal.upd_bak").exists())
+
+        # #9: SCM 1072 retry & pause_service failure reporting & apply_zapret_archive locked-file rollback
+        retry_calls: list[list[str]] = []
+        create_attempts = {"n": 0}
+        def _run_retry(args: list[str], **_kw):
+            retry_calls.append(args)
+            if len(args) > 1 and args[1] == "create":
+                create_attempts["n"] += 1
+                if create_attempts["n"] < 3:
+                    return (1072, "", "marked for deletion")
+            return (0, "ok", "")
+
+        with mock.patch.object(bk, "is_admin", return_value=True), mock.patch.object(
+            bk, "validate_zapret_dir", return_value=True
+        ), mock.patch.object(bk, "_is_system_service_dir", return_value=True), mock.patch.object(
+            bk, "harden_service_directory_acl", return_value=(True, "ok")
+        ), mock.patch.object(bk, "parse_strategy_bat", return_value="--wf-tcp=443"), mock.patch.object(
+            bk, "enable_tcp_timestamps", return_value=(True, "ok")
+        ), mock.patch.object(
+            bk, "query_service_state", side_effect=["STOPPED", "NOT_INSTALLED", "RUNNING"]
+        ), mock.patch.object(bk, "get_winws_pids", return_value=[]), mock.patch.object(
+            bk, "_run_cmd", side_effect=_run_retry
+        ), mock.patch.object(bk.time, "sleep"), mock.patch.object(
+            bk.winreg, "CreateKey"
+        ) as ck_mock, mock.patch.object(bk.winreg, "SetValueEx"):
+            ck_mock.return_value.__enter__ = mock.Mock(return_value=ck_mock.return_value)
+            ck_mock.return_value.__exit__ = mock.Mock(return_value=False)
+            ok_ret, msg_ret = bk.install_service(ZDIR, "general.bat")
+            self.assertTrue(ok_ret, msg_ret)
+            self.assertEqual(create_attempts["n"], 3)
+
+        with mock.patch.object(bk, "is_admin", return_value=True), mock.patch.object(
+            bk, "query_service_state", return_value="STOP_PENDING"
+        ), mock.patch.object(bk, "get_winws_pids", return_value=[111]), mock.patch.object(
+            bk, "_run_cmd", return_value=(0, "", "")
+        ), mock.patch.object(bk.time, "sleep"):
+            ok_pause, msg_pause = bk.pause_service()
+            self.assertFalse(ok_pause)
+            self.assertIn("STOP_PENDING", msg_pause)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            t_zap = tmp_p / "zap"
+            for sub in ("bin", "lua", "lists", "utils"):
+                (t_zap / sub).mkdir(parents=True)
+            (t_zap / "service.bat").write_text('set "LOCAL_VERSION=2.0.0"\n', encoding="utf-8")
+            (t_zap / "general.bat").write_text("old_bat", encoding="utf-8")
+            (t_zap / "bin" / "winws2.exe").write_bytes(b"OLD_BIN")
+            (t_zap / "bin" / "WinDivert64.sys").write_bytes(b"SYS")
+            upd_zip = tmp_p / "upd.zip"
+            with zipfile.ZipFile(upd_zip, "w") as zf:
+                zf.writestr("service.bat", 'set "LOCAL_VERSION=2.0.1"\n')
+                zf.writestr("general.bat", "new_bat")
+                zf.writestr("bin/winws2.exe", b"NEW_BIN")
+                zf.writestr("lists/list-general.txt", "youtube.com\n")
+            real_copytree = shutil.copytree
+            def _ct_side(src, dst, *args, **kwargs):
+                if "rollback" not in str(dst):
+                    raise PermissionError("locked")
+                return real_copytree(src, dst, *args, **kwargs)
+
+            with mock.patch.object(bk.shutil, "copytree", side_effect=_ct_side), mock.patch.object(
+                bk, "_restore_tree_best_effort", wraps=bk._restore_tree_best_effort
+            ) as rb_mock:
+                ok_rb, msg_rb = bk.apply_zapret_archive(str(t_zap), upd_zip, manage_service=False)
+                self.assertFalse(ok_rb)
+                self.assertIn("откат", msg_rb)
+                rb_mock.assert_called_once()
+                self.assertEqual((t_zap / "bin" / "winws2.exe").read_bytes(), b"OLD_BIN")
+
+        # #5 & #6: UI MainWindow closeEvent & AutoStrategyDialog QThread rejection hooks
+        ui_src = (ROOT / "src" / "zapret_gui" / "ui_main.py").read_text(encoding="utf-8")
+        self.assertIn("def reject(self)", ui_src)
+        self.assertIn("def _stop_worker_safely(", ui_src)
+        self.assertIn("self._quit_app()", ui_src)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -23,9 +24,11 @@ def get_app_dir() -> Path:
 PROJECT_DIR = get_app_dir()
 CONFIG_PATH = PROJECT_DIR / "app_config.json"
 DEFAULT_ZAPRET_DIR = ""
-SAFE_SYSTEM_ZAPRET_DIR = (
-    Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "Zapret2Manager" / "zapret"
-)
+SAFE_PROGRAM_DATA_DIR = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "Zapret2Manager"
+SAFE_SYSTEM_ZAPRET_DIR = SAFE_PROGRAM_DATA_DIR / "zapret"
+SAFE_STAGING_DIR = SAFE_PROGRAM_DATA_DIR / "staging"
+SAFE_RUN_DIR = SAFE_PROGRAM_DATA_DIR / "run"
+SAFE_LOGS_DIR = SAFE_PROGRAM_DATA_DIR / "logs"
 
 
 def _is_valid_zapret_dir(p: Path) -> bool:
@@ -141,28 +144,38 @@ def get_bundled_tg_proxy_exe() -> Optional[Path]:
     return None
 
 
+def _is_in_user_temp_or_downloads(path: Path) -> bool:
+    try:
+        resolved = os.path.normcase(os.path.abspath(str(path.resolve())))
+    except OSError:
+        return True
+    roots: list[Path] = [Path.home() / "Downloads", Path(tempfile.gettempdir())]
+    for env_key in ("TEMP", "TMP"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            roots.append(Path(val))
+    for root in roots:
+        try:
+            r_norm = os.path.normcase(os.path.abspath(str(root.resolve())))
+        except OSError:
+            continue
+        if resolved == r_norm or resolved.startswith(r_norm + os.sep):
+            return True
+    return False
+
+
 def detect_tg_proxy_exe() -> str:
     # 1) Bundled tg-proxy\TgWsProxy_windows.exe inside portable app dir
     bundled = get_bundled_tg_proxy_exe()
     if bundled is not None:
         return str(bundled)
 
-    # 2) Currently running TgWsProxy process
-    try:
-        import psutil
+    # 2) Dev vendor copy
+    dev_cand = get_app_dir() / "vendor" / "tg-proxy" / "TgWsProxy_windows.exe"
+    if dev_cand.is_file():
+        return str(dev_cand.resolve())
 
-        for proc in psutil.process_iter(["name", "exe"]):
-            try:
-                name = (proc.info.get("name") or "").lower()
-                exe = proc.info.get("exe") or ""
-                if "tgwsproxy" in name and exe and Path(exe).is_file():
-                    return str(Path(exe).resolve())
-            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
-                continue
-    except Exception:
-        pass
-
-    # 3) Autostart registry entry HKCU\...\Run\TgWsProxy
+    # 3) Autostart registry entry HKCU\...\Run\TgWsProxy (exact exe name, never from Downloads/TEMP)
     if winreg is not None:
         try:
             with winreg.OpenKey(
@@ -173,22 +186,14 @@ def detect_tg_proxy_exe() -> str:
                 raw = str(val).strip().strip('"')
                 if raw:
                     cand = Path(raw.split('" ')[0].strip('"'))
-                    if cand.is_file():
+                    if (
+                        cand.is_file()
+                        and cand.name.lower() in ("tgwsproxy_windows.exe", "tgwsproxy.exe")
+                        and not _is_in_user_temp_or_downloads(cand)
+                    ):
                         return str(cand.resolve())
         except OSError:
             pass
-
-    # 4) Dev vendor copy
-    dev_cand = get_app_dir() / "vendor" / "tg-proxy" / "TgWsProxy_windows.exe"
-    if dev_cand.is_file():
-        return str(dev_cand.resolve())
-
-    # 5) Common Downloads paths
-    dl = Path.home() / "Downloads"
-    for fname in ("TgWsProxy_windows.exe", "TgWsProxy.exe"):
-        cand = dl / fname
-        if cand.is_file():
-            return str(cand.resolve())
 
     return ""
 

@@ -77,6 +77,21 @@ from .widgets import (
 )
 
 
+_ORPHAN_WORKERS: list[QThread] = []
+
+
+def _detach_running_thread(thread: QThread) -> None:
+    if thread not in _ORPHAN_WORKERS:
+        _ORPHAN_WORKERS.append(thread)
+
+    def _on_orphan_done() -> None:
+        if thread in _ORPHAN_WORKERS:
+            _ORPHAN_WORKERS.remove(thread)
+        thread.deleteLater()
+
+    thread.finished.connect(_on_orphan_done)
+
+
 class BrowserScanDialog(QDialog):
     def __init__(
         self,
@@ -338,10 +353,36 @@ class AutoStrategyDialog(QDialog):
             self.selected_strategy = self.table.item(row, 0).text()
             self.accept()
 
-    def closeEvent(self, event: QCloseEvent) -> None:
-        if self._worker and self._worker.isRunning():
+    def _stop_worker_safely(self, timeout_ms: int = 6000) -> None:
+        worker = self._worker
+        if worker is None:
+            return
+        if worker.isRunning():
             self._cancel_ev.set()
-            self._worker.wait(3000)
+            try:
+                worker.step_done.disconnect()
+            except Exception:
+                pass
+            try:
+                worker.finished_bench.disconnect()
+            except Exception:
+                pass
+            if not worker.wait(timeout_ms) and worker.isRunning():
+                _detach_running_thread(worker)
+                self._worker = None
+                return
+        self._worker = None
+
+    def reject(self) -> None:
+        self._stop_worker_safely()
+        super().reject()
+
+    def accept(self) -> None:
+        self._stop_worker_safely()
+        super().accept()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._stop_worker_safely()
         super().closeEvent(event)
 
 
@@ -363,6 +404,7 @@ class MainWindow(QMainWindow):
         self._last_diag_items: list[bk.DiagnosticItem] = []
         self._last_test_results: list[bk.ConnectivityResult] = []
         self._force_quit = False
+        self._quitting = False
         self._proc_metrics = mt.ProcessMetricsCollector()
         self._tg_tracker = mt.TgTrafficTracker()
         self._metrics_history = mt.MetricsHistory(max_points=30)
@@ -1849,11 +1891,28 @@ class MainWindow(QMainWindow):
             pass
 
     def _quit_app(self) -> None:
+        if self._quitting:
+            return
+        self._quitting = True
         self._save_ui_state()
         self._force_quit = True
         self._timer.stop()
         if hasattr(self, "_pulse_timer"):
             self._pulse_timer.stop()
+
+        for w in list(self._workers):
+            for sig in (w.finished_ok, w.failed, w.finished):
+                try:
+                    sig.disconnect()
+                except Exception:
+                    pass
+            if w.isRunning():
+                w.requestInterruption()
+                if not w.wait(2500) and w.isRunning():
+                    _detach_running_thread(w)
+            if w in self._workers:
+                self._workers.remove(w)
+
         self.tray.hide()
         guard = getattr(self, "_instance_guard", None)
         if guard is not None:
@@ -1875,6 +1934,8 @@ class MainWindow(QMainWindow):
                 2500,
             )
             return
+        if not self._force_quit:
+            self._quit_app()
         super().closeEvent(event)
 
     # ------------------------------------------------------------------ Helpers
@@ -2645,6 +2706,7 @@ class MainWindow(QMainWindow):
         self._run_async(
             bk.restart_service,
             _done,
+            self.cfg.zapret_dir,
             busy_btn=self.btn_restart,
             busy_text="Перезапуск...",
         )
