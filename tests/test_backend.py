@@ -390,7 +390,7 @@ class TestBackend(unittest.TestCase):
                 self.assertEqual(Path(cfg_mod.detect_tg_proxy_exe()).resolve(), bundled_exe.resolve())
 
     def test_v120_benchmark_helpers_and_sanitized_report(self) -> None:
-        self.assertEqual(APP_VERSION, "3.0.0")
+        self.assertEqual(APP_VERSION, "3.0.1")
 
         quick = bk.select_benchmark_strategies(ZDIR, full=False)
         full = bk.select_benchmark_strategies(ZDIR, full=True)
@@ -1745,6 +1745,117 @@ class TestBackend(unittest.TestCase):
             self.assertEqual(c_loaded.theme, "indigo")
             self.assertEqual(c_loaded.language, "tt")
             self.assertEqual(c_loaded.last_tab, 6)
+
+    def test_v301_awg_installer_and_direct_sites_ux(self) -> None:
+        import hashlib
+        import json
+        import subprocess
+        from PySide6.QtWidgets import QApplication
+        from zapret_gui import ui_main as ui_mod
+        from zapret_gui import vpn_page as vp_mod
+
+        # 1. Non-admin rejected cleanly
+        with mock.patch.object(bk, "is_admin", return_value=False):
+            ok_na, msg_na = vp_mod.download_and_install_amneziawg_from_github()
+        self.assertFalse(ok_na)
+        self.assertIn("администратор", msg_na)
+
+        # 2. SHA-256 mismatch rejected, valid MSI triggers msiexec.exe /qn /norestart DO_NOT_LAUNCH=1
+        msi_bytes = b"\xd0\xcf\x11\xe0" + b"\x00" * (600 * 1024)
+        good_sha = hashlib.sha256(msi_bytes).hexdigest()
+        bad_api = json.dumps(
+            {
+                "tag_name": "v3.1.0",
+                "assets": [
+                    {
+                        "name": "amneziawg-amd64-3.1.0.msi",
+                        "browser_download_url": "https://github.com/amnezia-vpn/amneziawg-windows-client/releases/download/v3.1.0/amneziawg-amd64-3.1.0.msi",
+                        "digest": f"sha256:{'f' * 64}",
+                    }
+                ],
+            }
+        ).encode("utf-8")
+        with mock.patch.object(bk, "is_admin", return_value=True), mock.patch.object(
+            bk, "_http_get_bytes", side_effect=[bad_api, msi_bytes]
+        ):
+            ok_bad, msg_bad = vp_mod.download_and_install_amneziawg_from_github()
+        self.assertFalse(ok_bad)
+        self.assertIn("SHA-256", msg_bad)
+
+        good_api = json.dumps(
+            {
+                "tag_name": "v3.1.0",
+                "assets": [
+                    {
+                        "name": "amneziawg-amd64-3.1.0.msi",
+                        "browser_download_url": "https://github.com/amnezia-vpn/amneziawg-windows-client/releases/download/v3.1.0/amneziawg-amd64-3.1.0.msi",
+                        "digest": f"sha256:{good_sha}",
+                    }
+                ],
+            }
+        ).encode("utf-8")
+        fake_res = subprocess.CompletedProcess(["msiexec.exe"], 0, "", "")
+        with tempfile.TemporaryDirectory() as st_tmp:
+            st_dir = Path(st_tmp) / "awg_stage"
+            st_dir.mkdir()
+            with mock.patch.object(bk, "is_admin", return_value=True), mock.patch.object(
+                bk, "_create_secure_staging_dir", return_value=st_dir
+            ), mock.patch.object(
+                bk, "_http_get_bytes", side_effect=[good_api, msi_bytes]
+            ), mock.patch.object(vp_mod.subprocess, "run", return_value=fake_res) as run_mock:
+                ok_ok, msg_ok = vp_mod.download_and_install_amneziawg_from_github()
+        self.assertTrue(ok_ok, msg_ok)
+        args_used = run_mock.call_args.args[0]
+        self.assertEqual(Path(args_used[0]).name.lower(), "msiexec.exe")
+        self.assertIn("/qn", args_used)
+        self.assertIn("/norestart", args_used)
+        self.assertIn("DO_NOT_LAUNCH=1", args_used)
+
+        # 3. AWG profile shows rules notice & disables rule_mode, while keeping default_sites enabled
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        _ = app
+        fake_cfg = cfg_mod.AppConfig(
+            zapret_dir=ZDIR,
+            auto_check_updates=False,
+            live_metrics_enabled=False,
+            minimize_to_tray=False,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            vpn_tmp = Path(tmp) / "vpn"
+            vpn_tmp.mkdir()
+            (vpn_tmp / "profiles.json").write_text(
+                json.dumps(
+                    {
+                        "index": 0,
+                        "profiles": [{"name": "TestAWG", "kind": "awg", "path": str(vpn_tmp / "awg.conf")}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.object(ui_mod, "load_config", return_value=fake_cfg), mock.patch.object(
+                ui_mod, "save_config", return_value=None
+            ), mock.patch.object(ui_mod.MainWindow, "refresh_all", return_value=None), mock.patch.object(
+                vp_mod, "DATA", vpn_tmp
+            ), mock.patch.object(
+                vp_mod, "STORE", vpn_tmp / "profiles.json"
+            ), mock.patch.object(
+                vp_mod, "LEGACY_DATA", Path(tmp) / "no_legacy"
+            ):
+                win = ui_mod.MainWindow()
+                try:
+                    self.assertFalse(win.vpn_page.lbl_rules_notice.isHidden())
+                    self.assertFalse(win.vpn_page.route_mode.isEnabled())
+                    self.assertTrue(win.vpn_page.default_sites.isEnabled())
+                    win._timer.stop()
+                    win._pulse_timer.stop()
+                    if getattr(win, "tray", None) is not None:
+                        win.tray.hide()
+                finally:
+                    win._force_quit = True
+                    win.close()
+                    win.deleteLater()
+                    app.processEvents()
 
 
 if __name__ == "__main__":

@@ -64,6 +64,9 @@ STORE = DATA / "profiles.json"
 LEGACY_DATA = _LOCAL_APPDATA / "SuperManager" / "vpn"
 PROGRAMS = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
 SING_BOX_GITHUB_API_LATEST = "https://api.github.com/repos/SagerNet/sing-box/releases/latest"
+AMNEZIAWG_GITHUB_API_LATEST = (
+    "https://api.github.com/repos/amnezia-vpn/amneziawg-windows-client/releases/latest"
+)
 
 
 def _is_safe_public_https_url(url: str) -> bool:
@@ -144,6 +147,98 @@ def resolve_sing_box_exe() -> Optional[Path]:
         if cand.is_file():
             return cand.resolve()
     return None
+
+
+def resolve_amneziawg_exe() -> Optional[Path]:
+    cand = PROGRAMS / "AmneziaWG" / "amneziawg.exe"
+    if cand.is_file():
+        return cand.resolve()
+    return None
+
+
+def download_and_install_amneziawg_from_github() -> tuple[bool, str]:
+    if not bk.is_admin():
+        return False, "Для установки AmneziaWG нужны права администратора."
+    try:
+        raw = bk._http_get_bytes(
+            AMNEZIAWG_GITHUB_API_LATEST,
+            timeout=15,
+            extra_headers={"Accept": "application/vnd.github+json"},
+            require_trusted_host=True,
+        )
+        data = json.loads(raw.decode("utf-8", errors="ignore"))
+    except Exception as exc:
+        return False, f"Не удалось получить список релизов AmneziaWG: {exc}"
+
+    tag = str(data.get("tag_name") or "").strip() if isinstance(data, dict) else ""
+    assets = data.get("assets", []) if isinstance(data, dict) else []
+    selected_asset = None
+    fallback_asset = None
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name") or "").lower()
+        dl = str(asset.get("browser_download_url") or "")
+        if not name.endswith(".msi"):
+            continue
+        if not bk.is_trusted_download_url(dl, repo_prefix="amnezia-vpn/amneziawg-windows-client"):
+            continue
+        if "amd64" in name:
+            selected_asset = asset
+            break
+        if "x64" in name and fallback_asset is None:
+            fallback_asset = asset
+
+    chosen = selected_asset or fallback_asset
+    if not chosen:
+        return False, "В последнем релизе amnezia-vpn/amneziawg-windows-client не найден MSI-установщик amd64."
+
+    dl_url = str(chosen.get("browser_download_url") or "")
+    expected_sha256 = ""
+    dig = str(chosen.get("digest") or "").strip()
+    m_dig = re.fullmatch(r"sha256:([0-9a-fA-F]{64})", dig, re.IGNORECASE)
+    if m_dig:
+        expected_sha256 = m_dig.group(1).lower()
+
+    try:
+        payload = bk._http_get_bytes(dl_url, timeout=120, require_trusted_host=True)
+    except Exception as exc:
+        return False, f"Ошибка скачивания AmneziaWG: {exc}"
+
+    if len(payload) < 512 * 1024 or not payload.startswith(b"\xd0\xcf\x11\xe0"):
+        return False, "Скачанный файл AmneziaWG не является корректным MSI-установщиком."
+    if expected_sha256 and not bk.verify_sha256_bytes(payload, expected_sha256):
+        return False, "Контрольная сумма SHA-256 установщика AmneziaWG не совпала."
+
+    stage_dir = bk._create_secure_staging_dir(prefix="awg_inst_")
+    msi_path = stage_dir / "amneziawg-amd64.msi"
+    try:
+        msi_path.write_bytes(payload)
+        proc = subprocess.run(
+            [
+                bk._system_exe("msiexec.exe"),
+                "/i",
+                str(msi_path),
+                "/qn",
+                "/norestart",
+                "DO_NOT_LAUNCH=1",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except Exception as exc:
+        return False, f"Не удалось запустить установку AmneziaWG: {exc}"
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+    ver_clean = tag.lstrip("vV") or "latest"
+    if proc.returncode == 0:
+        return True, f"Клиент AmneziaWG ({ver_clean}) установлен."
+    if proc.returncode == 3010:
+        return True, f"Клиент AmneziaWG ({ver_clean}) установлен (для драйвера может потребоваться перезагрузка)."
+    return False, f"Ошибка установки AmneziaWG (код {proc.returncode})."
 
 
 def download_sing_box_from_github() -> tuple[bool, str]:
@@ -371,6 +466,17 @@ class VpnPage(QWidget):
         core_row.addWidget(self.btn_dl_singbox)
         layout.addLayout(core_row)
 
+        awg_row = QHBoxLayout()
+        awg_row.setSpacing(8)
+        self.lbl_awg_core = QLabel()
+        self.lbl_awg_core.setWordWrap(True)
+        self.btn_install_awg = QPushButton(tr("Установить AmneziaWG с GitHub"))
+        self.btn_install_awg.setObjectName("AccentBtn")
+        self.btn_install_awg.clicked.connect(self._on_install_awg)
+        awg_row.addWidget(self.lbl_awg_core, 1)
+        awg_row.addWidget(self.btn_install_awg)
+        layout.addLayout(awg_row)
+
         self.active_profile = QLabel()
         self.active_profile.setWordWrap(True)
         layout.addWidget(self.active_profile)
@@ -437,6 +543,15 @@ class VpnPage(QWidget):
         self.adguard.setChecked(bool(self.data.get("adguard", False)))
         routing.addRow(self.adguard)
         layout.addLayout(routing)
+        self.lbl_rules_notice = QLabel(
+            "Для профилей AmneziaWG и OpenVPN маршруты задаются внутри конфига (.conf/.ovpn). "
+            "Доменная маршрутизация, гибрид, 91 прямой российский домен и исключения приложений "
+            "работают на профилях sing-box (VLESS / Hysteria2 / WireGuard)."
+        )
+        self.lbl_rules_notice.setWordWrap(True)
+        self.lbl_rules_notice.setStyleSheet("color: #FCD34D;")
+        self.lbl_rules_notice.hide()
+        layout.addWidget(self.lbl_rules_notice)
         self.split = QCheckBox("Направлять исключения напрямую")
         self.split.setChecked(bool(self.data.get("exclude_enabled", True)))
         layout.addWidget(self.split)
@@ -468,6 +583,7 @@ class VpnPage(QWidget):
         sites_group = section("Сайты напрямую")
         sites_group.addWidget(self.sites)
         self.default_sites = QPushButton("Список прямых сайтов по умолчанию…")
+        self.default_sites.setMinimumHeight(40)
         self.default_sites.clicked.connect(lambda: self.guard(self.edit_default_sites))
         sites_group.addWidget(self.default_sites)
         self.auto_route_sites = QCheckBox("VPN только для проверенных недоступных сайтов")
@@ -487,7 +603,6 @@ class VpnPage(QWidget):
             self.apps,
             self.networks,
             self.sites,
-            self.default_sites,
             self.auto_route_sites,
             self.probe_sites,
             processes,
@@ -519,6 +634,7 @@ class VpnPage(QWidget):
         if app is not None:
             app.aboutToQuit.connect(self.shutdown)
         self._refresh_singbox_status()
+        self._refresh_awg_status()
         self.rebuild_profiles(reveal=True)
         self.sync()
 
@@ -551,6 +667,35 @@ class VpnPage(QWidget):
             _done,
             busy_btn=self.btn_dl_singbox,
             busy_text="Скачивание sing-box…",
+        )
+
+    def _refresh_awg_status(self) -> None:
+        awg_exe = resolve_amneziawg_exe()
+        if awg_exe is None:
+            self.lbl_awg_core.setText(f"{tr('Ядро AmneziaWG')}: не установлено (нужно только для .conf AmneziaWG)")
+            self.lbl_awg_core.setStyleSheet("color: #FCD34D;")
+            return
+        self.lbl_awg_core.setText(f"{tr('Ядро AmneziaWG')}: установлен ({awg_exe})")
+        self.lbl_awg_core.setStyleSheet("color: #6EE7B7;")
+
+    def _on_install_awg(self) -> None:
+        if not self.owner._ensure_admin_ui():
+            return
+
+        def _done(res: tuple[bool, str]) -> None:
+            ok, msg = res
+            self._refresh_awg_status()
+            self.status.setText(msg)
+            self.owner.log(msg)
+            self.owner.show_toast(msg, "ok" if ok else "error", 5500)
+            if not ok:
+                QMessageBox.warning(self, "AmneziaWG", msg)
+
+        self.owner._run_async(
+            download_and_install_amneziawg_from_github,
+            _done,
+            busy_btn=self.btn_install_awg,
+            busy_text="Установка AmneziaWG…",
         )
 
     def profile_tab(self, title):
@@ -780,11 +925,15 @@ class VpnPage(QWidget):
             "Настроить MTU выбранного профиля" if wireguard_selected else "Выберите профиль WireGuard"
         )
         supports_rules = index < 0 or index >= len(self.profiles) or self.profiles[index]["kind"] not in ("awg", "openvpn")
+        self.lbl_rules_notice.setVisible(not supports_rules)
         self.split.setEnabled(supports_rules)
         self.route_mode.setEnabled(supports_rules)
         self.force_sites.setEnabled(supports_rules)
         for widget in self.rule_widgets:
             widget.setEnabled(supports_rules and self.split.isChecked())
+        default_cnt = len(self.data.get("default_direct_sites", DEFAULT_DIRECT_SITES))
+        self.default_sites.setEnabled(not running and not pending)
+        self.default_sites.setToolTip(f"Текущих доменов по умолчанию: {default_cnt}")
         self.auto_route_sites.setEnabled(supports_rules)
         self.probe_sites.setEnabled(supports_rules and self.auto_route_sites.isChecked())
         self.setEnabled(not running and not pending)

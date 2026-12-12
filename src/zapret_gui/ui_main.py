@@ -1843,6 +1843,7 @@ class MainWindow(QMainWindow):
         translate_widgets(self, self.cfg.language)
         if hasattr(self, "vpn_page"):
             self.vpn_page._refresh_singbox_status()
+            self.vpn_page._refresh_awg_status()
             self.vpn_page.sync()
         save_config(self.cfg)
 
