@@ -1,0 +1,1131 @@
+import io
+import ipaddress
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Optional
+from uuid import uuid4
+
+import psutil
+from PySide6.QtCore import QProcess, QSignalBlocker, QSize, Qt, QTimer
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLayout,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSpinBox,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import backend as bk
+from .config import atomic_write_text, get_app_dir
+from .exception_list import ExceptionList
+from .interface_text import tr
+from .network_diagnostics import record
+from .process_picker import ProcessPicker
+from .vpn_config import (
+    ADGUARD_SERVERS,
+    DEFAULT_DIRECT_SITES,
+    awg_adguard,
+    check_openvpn,
+    config,
+    domain_suffixes,
+    subscription,
+    wireguard,
+)
+
+_LOCAL_APPDATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
+DATA = _LOCAL_APPDATA / "ZapretManager" / "vpn"
+STORE = DATA / "profiles.json"
+LEGACY_DATA = _LOCAL_APPDATA / "SuperManager" / "vpn"
+PROGRAMS = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+SING_BOX_GITHUB_API_LATEST = "https://api.github.com/repos/SagerNet/sing-box/releases/latest"
+
+
+def _is_safe_public_https_url(url: str) -> bool:
+    if not url or not isinstance(url, str):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url.strip())
+    except Exception:
+        return False
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    host = parsed.hostname.strip().rstrip(".").lower()
+    if not host or host == "localhost" or host.endswith(".local"):
+        return False
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        return True
+    return not (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_reserved
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+    )
+
+
+class _SafeSubRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        if not _is_safe_public_https_url(target):
+            raise urllib.error.URLError(f"Отклонён небезопасный редирект подписки: {target}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _migrate_legacy_vpn_data() -> None:
+    if STORE.exists():
+        return
+    legacy_store = LEGACY_DATA / "profiles.json"
+    if not legacy_store.is_file():
+        return
+    try:
+        DATA.mkdir(parents=True, exist_ok=True)
+        for item in LEGACY_DATA.iterdir():
+            if item.is_file() and item.suffix.lower() in (".ovpn", ".conf"):
+                dst = DATA / item.name
+                if not dst.exists():
+                    shutil.copy2(item, dst)
+        raw = legacy_store.read_text("utf-8")
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            shutil.copy2(legacy_store, STORE)
+            return
+        if isinstance(parsed, dict):
+            legacy_prefix = str(LEGACY_DATA)
+            for prof in parsed.get("profiles", []):
+                if isinstance(prof, dict):
+                    p_str = str(prof.get("path") or "")
+                    if p_str and p_str.lower().startswith(legacy_prefix.lower()):
+                        rel = Path(p_str).name
+                        prof["path"] = str(DATA / rel)
+            atomic_write_text(STORE, json.dumps(parsed, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def resolve_sing_box_exe() -> Optional[Path]:
+    app_dir = get_app_dir()
+    for cand in (
+        app_dir / "vpn" / "sing-box.exe",
+        DATA / "bin" / "sing-box.exe",
+        app_dir / "vendor" / "vpn" / "sing-box.exe",
+    ):
+        if cand.is_file():
+            return cand.resolve()
+    return None
+
+
+def download_sing_box_from_github() -> tuple[bool, str]:
+    try:
+        raw = bk._http_get_bytes(
+            SING_BOX_GITHUB_API_LATEST,
+            timeout=15,
+            extra_headers={"Accept": "application/vnd.github+json"},
+            require_trusted_host=True,
+        )
+        data = json.loads(raw.decode("utf-8", errors="ignore"))
+    except Exception as exc:
+        return False, f"Не удалось получить список релизов sing-box: {exc}"
+
+    tag = str(data.get("tag_name") or "").strip()
+    assets = data.get("assets", []) if isinstance(data, dict) else []
+    selected_asset = None
+    fallback_asset = None
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name") or "").lower()
+        dl = str(asset.get("browser_download_url") or "")
+        if not (name.startswith("sing-box-") and name.endswith("-windows-amd64.zip")):
+            continue
+        if not bk.is_trusted_download_url(dl, repo_prefix="SagerNet/sing-box"):
+            continue
+        if "legacy" in name:
+            if fallback_asset is None:
+                fallback_asset = asset
+        else:
+            selected_asset = asset
+            break
+
+    chosen = selected_asset or fallback_asset
+    if not chosen:
+        return False, "В последнем релизе SagerNet/sing-box не найден архив windows-amd64.zip."
+
+    dl_url = str(chosen.get("browser_download_url") or "")
+    expected_sha256 = ""
+    dig = str(chosen.get("digest") or "").strip()
+    m_dig = re.fullmatch(r"sha256:([0-9a-fA-F]{64})", dig, re.IGNORECASE)
+    if m_dig:
+        expected_sha256 = m_dig.group(1).lower()
+
+    try:
+        payload = bk._http_get_bytes(dl_url, timeout=90, require_trusted_host=True)
+    except Exception as exc:
+        return False, f"Ошибка скачивания sing-box: {exc}"
+
+    if len(payload) < 1024 or not payload.startswith(b"PK"):
+        return False, "Скачанный файл sing-box не является корректным ZIP-архивом."
+    if expected_sha256 and not bk.verify_sha256_bytes(payload, expected_sha256):
+        return False, "Контрольная сумма SHA-256 архива sing-box не совпала."
+
+    exe_bytes: Optional[bytes] = None
+    try:
+        with zipfile.ZipFile(io.BytesIO(payload), "r") as zf:
+            bad = zf.testzip()
+            if bad is not None:
+                return False, f"Архив sing-box повреждён (файл {bad})."
+            for member in zf.infolist():
+                norm = member.filename.replace("\\", "/")
+                if norm.startswith("/") or ".." in Path(member.filename).parts:
+                    return False, f"Небезопасный путь в архиве sing-box: {member.filename}"
+                low_norm = norm.lower()
+                if low_norm == "sing-box.exe" or low_norm.endswith("/sing-box.exe"):
+                    exe_bytes = zf.read(member)
+                    break
+    except Exception as exc:
+        return False, f"Ошибка распаковки архива sing-box: {exc}"
+
+    if not exe_bytes or len(exe_bytes) < 1024 * 1024 or not exe_bytes.startswith(b"MZ"):
+        return False, "В архиве не найден корректный бинарник sing-box.exe."
+
+    bin_dir = DATA / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    target = bin_dir / "sing-box.exe"
+    fd, tmp_name = tempfile.mkstemp(prefix=".sing-box_", suffix=".exe.tmp", dir=str(bin_dir))
+    try:
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(exe_bytes)
+        os.replace(tmp_name, target)
+    except Exception as exc:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        return False, f"Не удалось сохранить sing-box.exe: {exc}"
+
+    ver_clean = tag.lstrip("vV") or "latest"
+    try:
+        atomic_write_text(bin_dir / "sing-box-version.txt", ver_clean + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    return True, f"Ядро sing-box {tag or ver_clean} установлено в {target}."
+
+
+def download(url):
+    if not _is_safe_public_https_url(url):
+        raise ValueError("Для подписки нужен публичный HTTPS-адрес")
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "ZapretManager/3.0.0 (Windows; sing-box)",
+            "Accept": "text/plain, application/octet-stream;q=0.9, */*;q=0.1",
+        },
+    )
+    openers = (
+        urllib.request.build_opener(_SafeSubRedirectHandler()),
+        urllib.request.build_opener(urllib.request.ProxyHandler({}), _SafeSubRedirectHandler()),
+    )
+    data = None
+    last_exc = None
+    for opener in openers:
+        try:
+            with opener.open(request, timeout=20) as response:
+                data = response.read(4_000_001)
+            break
+        except urllib.error.HTTPError as exc:
+            raise ValueError(
+                f"Сервер подписки вернул HTTP {exc.code}. Проверьте доступ и поддержку универсальной ссылки."
+            ) from None
+        except urllib.error.URLError as exc:
+            if "небезопасный редирект" in str(exc.reason):
+                raise ValueError(str(exc.reason)) from None
+            last_exc = exc
+        except OSError as exc:
+            last_exc = exc
+    if data is None:
+        raise ValueError(f"Сервер подписки недоступен ({last_exc})") from None
+    if len(data) > 4_000_000:
+        raise ValueError("Подписка превышает 4 МБ")
+    return subscription(data.decode("utf-8-sig"))
+
+
+def find_unreachable_sites(domains):
+    curl = bk._system_exe("curl.exe")
+
+    def unavailable(domain):
+        try:
+            result = subprocess.run(
+                [
+                    str(curl),
+                    "-sS",
+                    "-I",
+                    "--noproxy",
+                    "*",
+                    "--connect-timeout",
+                    "3",
+                    "--max-time",
+                    "5",
+                    "-o",
+                    "NUL",
+                    "-w",
+                    "%{http_code}",
+                    "https://" + domain,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=6,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            return result.returncode != 0 or result.stdout.strip() == "451"
+        except subprocess.TimeoutExpired:
+            return True
+
+    try:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            return [domain for domain, failed in zip(domains, pool.map(unavailable, domains)) if failed]
+    except OSError as exc:
+        return str(exc)
+
+
+class VpnPage(QWidget):
+    def __init__(self, owner, home):
+        super().__init__()
+        self.owner = owner
+        self.home = home
+        self.routing_probe = False
+        self.connecting = False
+        self.credential_file = None
+        self.proc = QProcess(self)
+        self.proc.finished.connect(self.finished)
+        self.proc.errorOccurred.connect(lambda _: self.status.setText("Ошибка запуска VPN"))
+        DATA.mkdir(parents=True, exist_ok=True)
+        _migrate_legacy_vpn_data()
+
+        loaded_data = {}
+        if STORE.is_file():
+            try:
+                raw_json = json.loads(STORE.read_text("utf-8"))
+                if isinstance(raw_json, dict):
+                    loaded_data = raw_json
+            except (OSError, ValueError):
+                loaded_data = {}
+        self.data = loaded_data
+
+        raw_profiles = self.data.get("profiles")
+        self.profiles = raw_profiles if isinstance(raw_profiles, list) else []
+        self.data["profiles"] = self.profiles
+        for profile in self.profiles:
+            if isinstance(profile, dict) and profile.get("kind") == "wireguard" and "imported_mtu" not in profile:
+                node = profile["node"]
+                profile["imported_mtu"] = node.get("mtu", 1280)
+                node["mtu"] = 1280
+        self.awg = str(self.data.get("active_awg") or "")
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(12)
+        layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        title = QLabel("VPN")
+        title.setObjectName("PageTitle")
+        layout.addWidget(title)
+
+        core_row = QHBoxLayout()
+        core_row.setSpacing(8)
+        self.lbl_singbox = QLabel()
+        self.lbl_singbox.setWordWrap(True)
+        self.btn_dl_singbox = QPushButton(tr("Скачать / обновить sing-box с GitHub"))
+        self.btn_dl_singbox.setObjectName("AccentBtn")
+        self.btn_dl_singbox.clicked.connect(self._on_download_singbox)
+        core_row.addWidget(self.lbl_singbox, 1)
+        core_row.addWidget(self.btn_dl_singbox)
+        layout.addLayout(core_row)
+
+        self.active_profile = QLabel()
+        self.active_profile.setWordWrap(True)
+        layout.addWidget(self.active_profile)
+        self.list = QComboBox(self)
+        self.list.hide()
+        self.list.addItems([p["name"] for p in self.profiles])
+        if self.profiles:
+            idx_val = int(self.data.get("index", 0) or 0)
+            self.list.setCurrentIndex(max(0, min(idx_val, len(self.profiles) - 1)))
+
+        self.profile_tabs = QTabWidget()
+        layout.addWidget(self.profile_tabs)
+        self.file_profiles, file_group = self.profile_tab("Из файлов")
+        self.sub_profiles, sub_group = self.profile_tab("Подписки и ссылки")
+        self.advanced = QPushButton("Расширенные настройки профиля…")
+        self.advanced.setMinimumHeight(40)
+        self.advanced.clicked.connect(lambda: self.guard(self.edit_wireguard))
+        file_group.addWidget(self.advanced)
+        self.auto_server = QCheckBox("Автоподбор сервера того же протокола")
+        self.auto_server.setChecked(bool(self.data.get("auto_server", False)))
+        self.auto_server.setToolTip(
+            "sing-box периодически сравнивает доступность и задержку VLESS или Hysteria в выбранной подписке."
+        )
+        sub_group.addWidget(self.auto_server)
+        self.sub_refresh = QPushButton("Обновить подписку")
+        self.sub_refresh.setMinimumHeight(40)
+        self.sub_refresh.clicked.connect(lambda: self.guard(self.refresh))
+        sub_group.addWidget(self.sub_refresh)
+        self.profile_tabs.currentChanged.connect(lambda _: self.update_profile_actions())
+
+        def section(name):
+            header = QPushButton("▸  " + name)
+            header.setCheckable(True)
+            header.setMinimumHeight(44)
+            header.setStyleSheet("text-align: left; padding-left: 14px; font-weight: 600;")
+            layout.addWidget(header)
+            panel = QWidget()
+            body = QVBoxLayout(panel)
+            body.setContentsMargins(16, 5, 6, 8)
+            body.setSpacing(10)
+            layout.addWidget(panel)
+            panel.hide()
+            header.toggled.connect(panel.setVisible)
+            header.toggled.connect(lambda opened: header.setText(("▾  " if opened else "▸  ") + tr(name)))
+            return body
+
+        for label, fn, group in (
+            ("Импорт файла", self.file, file_group),
+            ("Добавить ссылку или подписку", self.url, sub_group),
+        ):
+            button = QPushButton(label)
+            button.clicked.connect(lambda _, callback=fn: self.guard(callback))
+            button.setMinimumHeight(40)
+            group.insertWidget(0, button)
+
+        routing = QFormLayout()
+        self.route_mode = QComboBox()
+        self.route_mode.setProperty("translate_items", True)
+        for label, key in (("Весь трафик", "full"), ("Гибрид · Zapret + VPN", "hybrid"), ("Только мой список", "list")):
+            self.route_mode.addItem(label, key)
+        self.route_mode.setCurrentIndex(max(0, self.route_mode.findData(self.data.get("route_mode", "full"))))
+        routing.addRow("Маршрутизация", self.route_mode)
+        self.adguard = QCheckBox("Фильтровать рекламу через AdGuard DNS")
+        self.adguard.setChecked(bool(self.data.get("adguard", False)))
+        routing.addRow(self.adguard)
+        layout.addLayout(routing)
+        self.split = QCheckBox("Направлять исключения напрямую")
+        self.split.setChecked(bool(self.data.get("exclude_enabled", True)))
+        layout.addWidget(self.split)
+
+        apps_group = section("Приложения напрямую")
+        self.apps = ExceptionList(False, self.data.get("apps_entries"), self.data.get("exclude_apps", ""))
+        self.networks = QLineEdit(str(self.data.get("exclude_networks", "")))
+        self.networks.setPlaceholderText("10.0.0.0/8")
+        apps_group.addWidget(self.apps)
+        pickers = QHBoxLayout()
+        processes = QPushButton("Из запущенных…")
+        processes.clicked.connect(self.pick_process)
+        files = QPushButton("Выбрать EXE…")
+        files.clicked.connect(self.pick_files)
+        pickers.addWidget(processes)
+        pickers.addWidget(files)
+        apps_group.addLayout(pickers)
+
+        self.sites = ExceptionList(True, self.data.get("sites_entries"), self.data.get("exclude_sites", ""))
+        self.sites.setToolTip("Введите домены или вставьте ссылки через запятую. Поддомены тоже будут идти напрямую.")
+        self.split.setToolTip(
+            "Весь трафик идёт через VPN. Для профилей sing-box можно отправлять выбранные приложения, сайты и подсети напрямую."
+        )
+        processes.setToolTip("Добавить имя запущенного процесса в исключения VPN.")
+        files.setToolTip("Добавить одно или несколько приложений в исключения по имени EXE.")
+        self.apps.setToolTip("Все соединения этих приложений пойдут напрямую. Удалите имя, чтобы вернуть приложение в VPN.")
+        self.networks.setToolTip("Укажите IP-подсети через запятую, например 192.168.1.0/24.")
+
+        sites_group = section("Сайты напрямую")
+        sites_group.addWidget(self.sites)
+        self.default_sites = QPushButton("Список прямых сайтов по умолчанию…")
+        self.default_sites.clicked.connect(lambda: self.guard(self.edit_default_sites))
+        sites_group.addWidget(self.default_sites)
+        self.auto_route_sites = QCheckBox("VPN только для проверенных недоступных сайтов")
+        self.auto_route_sites.setChecked(bool(self.data.get("auto_route_sites", False)))
+        self.auto_route_sites.setToolTip(
+            "Перед подключением проверяет домены из списка ниже по HTTPS. Остальные сайты, .ru и .рф идут напрямую."
+        )
+        sites_group.addWidget(self.auto_route_sites)
+        self.probe_sites = QLineEdit(str(self.data.get("probe_sites", "")))
+        self.probe_sites.setPlaceholderText("Сайты для проверки, например youtube.com, discord.com")
+        sites_group.addWidget(self.probe_sites)
+
+        self.force_sites = ExceptionList(True, self.data.get("force_entries"), self.data.get("force_sites", ""))
+        section("Всегда через VPN").addWidget(self.force_sites)
+        section("Подсети напрямую").addWidget(self.networks)
+        self.rule_widgets = [
+            self.apps,
+            self.networks,
+            self.sites,
+            self.default_sites,
+            self.auto_route_sites,
+            self.probe_sites,
+            processes,
+            files,
+        ]
+        for control in self.rule_widgets:
+            control.setMinimumHeight(40)
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        layout.addStretch()
+
+        for signal in (
+            self.adguard.toggled,
+            self.route_mode.currentIndexChanged,
+            self.force_sites.changed,
+            self.auto_route_sites.toggled,
+            self.probe_sites.editingFinished,
+            self.auto_server.toggled,
+            self.list.currentIndexChanged,
+            self.split.toggled,
+            self.apps.changed,
+            self.networks.editingFinished,
+            self.sites.changed,
+        ):
+            signal.connect(self.save)
+        home.clicked.connect(lambda: self.guard(self.toggle))
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self.shutdown)
+        self._refresh_singbox_status()
+        self.rebuild_profiles(reveal=True)
+        self.sync()
+
+    def _refresh_singbox_status(self) -> None:
+        sb = resolve_sing_box_exe()
+        if sb is None:
+            self.lbl_singbox.setText(f"{tr('Ядро sing-box')}: не найдено (нужно для VLESS / Hysteria2 / WireGuard)")
+            self.lbl_singbox.setStyleSheet("color: #FCD34D;")
+            return
+        ver_file = sb.parent / "sing-box-version.txt"
+        ver = ""
+        if ver_file.is_file():
+            ver = ver_file.read_text(encoding="utf-8", errors="ignore").strip()
+        label = f"v{ver}" if ver else "готов"
+        self.lbl_singbox.setText(f"{tr('Ядро sing-box')}: {label} ({sb})")
+        self.lbl_singbox.setStyleSheet("color: #6EE7B7;")
+
+    def _on_download_singbox(self) -> None:
+        def _done(res: tuple[bool, str]) -> None:
+            ok, msg = res
+            self._refresh_singbox_status()
+            self.status.setText(msg)
+            self.owner.log(msg)
+            self.owner.show_toast(msg, "ok" if ok else "error", 5000)
+            if not ok:
+                QMessageBox.warning(self, "sing-box", msg)
+
+        self.owner._run_async(
+            download_sing_box_from_github,
+            _done,
+            busy_btn=self.btn_dl_singbox,
+            busy_text="Скачивание sing-box…",
+        )
+
+    def profile_tab(self, title):
+        panel = QWidget()
+        panel_layout = QVBoxLayout(panel)
+        profiles = QListWidget()
+        profiles.setMinimumHeight(205)
+        profiles.currentItemChanged.connect(self.choose_profile)
+        profiles.itemDoubleClicked.connect(lambda _: self.guard(self.toggle))
+        panel_layout.addWidget(profiles)
+        actions = QHBoxLayout()
+        delete = QPushButton("Удалить профиль")
+        delete.setMinimumHeight(40)
+        delete.clicked.connect(self.delete_profile)
+        actions.addWidget(delete)
+        panel_layout.addLayout(actions)
+        self.profile_tabs.addTab(panel, title)
+        return profiles, actions
+
+    def choose_profile(self, item, _previous):
+        if item is not None:
+            self.list.setCurrentIndex(item.data(Qt.ItemDataRole.UserRole))
+
+    def rebuild_profiles(self, reveal=False):
+        selected = self.list.currentIndex()
+        sources = {}
+        last_group = None
+        ordered = sorted(enumerate(self.profiles), key=lambda pair: pair[1].get("source", ""))
+        with QSignalBlocker(self.file_profiles), QSignalBlocker(self.sub_profiles):
+            self.file_profiles.clear()
+            self.sub_profiles.clear()
+            for index, profile in ordered:
+                kind = profile["kind"]
+                source = profile.get("source", "")
+                is_sub = bool(source) or kind in ("vless", "hysteria", "hysteria2")
+                target = self.sub_profiles if is_sub else self.file_profiles
+                if is_sub and source != last_group:
+                    if source:
+                        host = urlsplit(source).hostname or "Сервер"
+                        sources[source] = len(sources) + 1
+                        title = f"Подписка {sources[source]} · {host}"
+                    else:
+                        title = tr("Отдельные серверы")
+                    header = QListWidgetItem(title, target)
+                    header.setFlags(Qt.ItemFlag.NoItemFlags)
+                    header.setSizeHint(QSize(0, 30))
+                    last_group = source
+                protocol = {
+                    "wireguard": "WireGuard",
+                    "awg": "AmneziaWG",
+                    "openvpn": "OpenVPN",
+                    "vless": "VLESS",
+                    "hysteria": "Hysteria",
+                    "hysteria2": "Hysteria 2",
+                }.get(kind, kind)
+                item = QListWidgetItem(f"{profile['name']}  ·  {protocol}", target)
+                item.setData(Qt.ItemDataRole.UserRole, index)
+                item.setSizeHint(QSize(0, 42))
+                if index == selected:
+                    target.setCurrentItem(item)
+                    if reveal:
+                        self.profile_tabs.setCurrentIndex(int(is_sub))
+        self.update_profile_actions()
+
+    def update_profile_actions(self):
+        if not hasattr(self, "sub_refresh"):
+            return
+        index = self.list.currentIndex()
+        self.sub_refresh.setEnabled(0 <= index < len(self.profiles) and bool(self.profiles[index].get("source")))
+
+    def pick_process(self):
+        dialog = ProcessPicker(self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.guard(lambda: self.add_apps(dialog.selection()))
+
+    def pick_files(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, "Выберите приложения", "", "Приложения (*.exe)")
+        if paths:
+            self.guard(lambda: self.add_apps([Path(path).name for path in paths]))
+
+    def add_apps(self, additions):
+        self.apps.add_values(additions)
+
+    def edit_default_sites(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Сайты напрямую по умолчанию")
+        dialog.resize(510, 480)
+        layout = QVBoxLayout(dialog)
+        hint = QLabel("По одному домену на строку. Включает поддомены. Пустой список отключает эти исключения.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        sites = QPlainTextEdit("\n".join(self.data.get("default_direct_sites", DEFAULT_DIRECT_SITES)))
+        layout.addWidget(sites)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        reset = buttons.addButton("Восстановить список", QDialogButtonBox.ButtonRole.ResetRole)
+        reset.clicked.connect(lambda: sites.setPlainText("\n".join(DEFAULT_DIRECT_SITES)))
+
+        def save_sites():
+            try:
+                self.data["default_direct_sites"] = domain_suffixes(sites.toPlainText())
+                self.save()
+            except (ValueError, OSError) as exc:
+                QMessageBox.warning(dialog, "Сайты напрямую", str(exc))
+                return
+            dialog.accept()
+
+        buttons.accepted.connect(save_sites)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.exec()
+
+    def edit_wireguard(self):
+        index = self.list.currentIndex()
+        if index < 0 or self.profiles[index]["kind"] != "wireguard":
+            return
+
+        profile = self.profiles[index]
+        node = profile["node"]
+        current = node.get("mtu", 1280)
+        imported = profile.get("imported_mtu", current)
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Расширенные настройки WireGuard")
+        dialog.setMinimumWidth(420)
+        layout = QFormLayout(dialog)
+        layout.addRow("Профиль", QLabel(profile["name"]))
+        mtu = QSpinBox()
+        mtu.setRange(min(1280, current, imported), max(9000, current, imported))
+        mtu.setValue(current)
+        mtu.setSuffix(" байт")
+        layout.addRow("MTU", mtu)
+
+        presets = QHBoxLayout()
+        for value in (1280, 1380, 1400, 1420):
+            preset = QPushButton(str(value))
+            preset.clicked.connect(lambda _, size=value: mtu.setValue(size))
+            presets.addWidget(preset)
+        layout.addRow("Размеры для проверки", presets)
+        reset = QPushButton(f"Вернуть значение при импорте ({imported})")
+        reset.clicked.connect(lambda: mtu.setValue(imported))
+        layout.addRow(reset)
+
+        hint = QLabel("MTU применяется к WireGuard и виртуальному интерфейсу sing-box при следующем подключении.")
+        hint.setWordWrap(True)
+        layout.addRow(hint)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText(tr("Сохранить"))
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(tr("Отмена"))
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addRow(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        updated = {**profile, "node": {**node, "mtu": mtu.value()}, "imported_mtu": imported}
+        self.profiles[index] = updated
+        try:
+            self.save()
+        except OSError:
+            self.profiles[index] = profile
+            raise
+
+    def delete_profile(self):
+        visible = self.file_profiles if self.profile_tabs.currentIndex() == 0 else self.sub_profiles
+        item = visible.currentItem()
+        if item is None:
+            return
+        index = item.data(Qt.ItemDataRole.UserRole)
+        if index is None:
+            return
+        profile = self.profiles[index]
+        if QMessageBox.question(self, "Удалить профиль", f"Удалить «{profile['name']}»?") != QMessageBox.StandardButton.Yes:
+            return
+        self.profiles.pop(index)
+        self.list.blockSignals(True)
+        self.list.removeItem(index)
+        self.list.blockSignals(False)
+        self.rebuild_profiles(reveal=True)
+        self.save()
+        path = Path(profile.get("path", ""))
+        if path.parent == DATA and path.suffix in (".ovpn", ".conf"):
+            path.unlink(missing_ok=True)
+
+    def guard(self, fn):
+        try:
+            fn()
+        except (ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
+            QMessageBox.warning(self, "VPN", str(exc))
+
+    def save(self, *_):
+        self.data.update(
+            index=self.list.currentIndex(),
+            adguard=self.adguard.isChecked(),
+            route_mode=self.route_mode.currentData(),
+            force_entries=self.force_sites.entries,
+            auto_server=self.auto_server.isChecked(),
+            auto_route_sites=self.auto_route_sites.isChecked(),
+            probe_sites=self.probe_sites.text(),
+            exclude_enabled=self.split.isChecked(),
+            apps_entries=self.apps.entries,
+            sites_entries=self.sites.entries,
+            exclude_apps=self.apps.text(),
+            exclude_networks=self.networks.text(),
+            exclude_sites=self.sites.text(),
+            active_awg=self.awg,
+        )
+        atomic_write_text(STORE, json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.sync()
+
+    def sync(self):
+        running = bool(self.awg or self.proc.state() != QProcess.ProcessState.NotRunning)
+        pending = self.routing_probe or self.connecting
+        label = tr("Подключение VPN…" if pending else "Выключить VPN" if running else "Включить VPN")
+        self.home.setText(label + " · " + (self.list.currentText() or tr("выберите профиль")))
+        self.owner.vpn_start_progress.setVisible(pending)
+        index = self.list.currentIndex()
+        self.home.setEnabled(not pending)
+        self.active_profile.setText(tr("Выбранный профиль") + " · " + (self.list.currentText() or tr("выберите профиль")))
+        self.update_profile_actions()
+        other_list = self.sub_profiles if self.profile_tabs.currentIndex() == 0 else self.file_profiles
+        other = other_list.currentItem()
+        if other is not None and other.data(Qt.ItemDataRole.UserRole) != index:
+            with QSignalBlocker(other_list):
+                other_list.setCurrentRow(-1)
+        wireguard_selected = 0 <= index < len(self.profiles) and self.profiles[index]["kind"] == "wireguard"
+        self.advanced.setEnabled(wireguard_selected and not running)
+        self.advanced.setToolTip(
+            "Настроить MTU выбранного профиля" if wireguard_selected else "Выберите профиль WireGuard"
+        )
+        supports_rules = index < 0 or index >= len(self.profiles) or self.profiles[index]["kind"] not in ("awg", "openvpn")
+        self.split.setEnabled(supports_rules)
+        self.route_mode.setEnabled(supports_rules)
+        self.force_sites.setEnabled(supports_rules)
+        for widget in self.rule_widgets:
+            widget.setEnabled(supports_rules and self.split.isChecked())
+        self.auto_route_sites.setEnabled(supports_rules)
+        self.probe_sites.setEnabled(supports_rules and self.auto_route_sites.isChecked())
+        self.setEnabled(not running and not pending)
+
+    def add(self, profiles, source=""):
+        for p in profiles:
+            p["source"] = source
+        if source:
+            for i in reversed(range(len(self.profiles))):
+                if self.profiles[i].get("source") == source:
+                    self.profiles.pop(i)
+        self.profiles.extend(profiles)
+        self.list.blockSignals(True)
+        self.list.clear()
+        self.list.addItems([p["name"] for p in self.profiles])
+        self.list.setCurrentIndex(len(self.profiles) - len(profiles))
+        self.list.blockSignals(False)
+        self.rebuild_profiles(reveal=True)
+        self.save()
+
+    def file(self):
+        filename, _ = QFileDialog.getOpenFileName(self, "Импорт VPN", "", "VPN (*.conf *.ovpn *.txt)")
+        if not filename:
+            return
+        path = Path(filename)
+        raw = path.read_text("utf-8-sig")
+        if path.suffix.lower() == ".ovpn":
+            check_openvpn(raw)
+            target = DATA / (uuid4().hex + ".ovpn")
+            target.write_text(raw, "utf-8")
+            p = dict(name=path.stem, kind="openvpn", path=str(target), directory=str(path.parent))
+        elif "[interface]" in raw.lower():
+            if re.search(r"(?im)^\s*(PreUp|PostUp|PreDown|PostDown)\s*=", raw):
+                raise ValueError("Команды в конфиге туннеля не поддерживаются")
+            if re.search(r"(?im)^\s*(Jc|Jmin|S[1-4]|H[1-4]|I[1-5])\s*=", raw):
+                target = DATA / ("sm" + uuid4().hex[:12] + ".conf")
+                target.write_text(raw, "utf-8")
+                p = dict(name=path.stem, kind="awg", path=str(target))
+            else:
+                node = wireguard(raw)
+                p = dict(name=path.stem, kind="wireguard", node=node, imported_mtu=node["mtu"])
+                node["mtu"] = 1280
+        else:
+            profiles, skipped = subscription(raw)
+            self.add(profiles)
+            self.status.setText(f"Импортировано {len(profiles)}, пропущено {skipped}")
+            return
+        self.add([p])
+
+    def url(self):
+        url, ok = QInputDialog.getText(self, "VPN", "HTTPS-подписка или ссылка на узел")
+        if ok and url.strip():
+            url = url.strip()
+            if url.lower().startswith("happ://add/"):
+                url = url[len("happ://add/") :]
+                if not url.startswith("https://"):
+                    url = unquote(url)
+            if url.startswith("https://"):
+                self.fetch(url.strip())
+            else:
+                self.add(subscription(url.strip())[0])
+
+    def refresh(self):
+        i = self.list.currentIndex()
+        source = self.profiles[i].get("source") if i >= 0 else None
+        if not source:
+            raise ValueError("Выберите профиль из подписки")
+        self.fetch(source)
+
+    def fetch(self, source):
+        def done(result):
+            profiles, skipped = result
+            if self.proc.state() != QProcess.ProcessState.NotRunning or self.awg:
+                self.status.setText("Для изменения списка отключите VPN и повторите обновление")
+                return
+            self.add(profiles, source)
+            self.status.setText(f"Получено {len(profiles)}, пропущено {skipped}")
+
+        self.owner._run_async(download, done, source)
+
+    def awg_cmd(self, *args):
+        exe = PROGRAMS / "AmneziaWG" / "amneziawg.exe"
+        if not exe.is_file():
+            raise FileNotFoundError("AmneziaWG не найден в Program Files\\AmneziaWG\\amneziawg.exe")
+        subprocess.run(
+            [str(exe), *args],
+            check=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=30,
+        )
+
+    def toggle(self):
+        if self.connecting or self.routing_probe:
+            return
+        if self.awg:
+            tunnel_name = self.awg
+            self.connecting = True
+            self.status.setText("Отключается AmneziaWG…")
+            self.sync()
+
+            def _stop_awg():
+                self.awg_cmd("/uninstalltunnelservice", tunnel_name)
+                (DATA / "runtime" / f"{tunnel_name}.conf").unlink(missing_ok=True)
+                return True
+
+            def _stop_awg_done(_res):
+                self.awg = ""
+                self.connecting = False
+                self.status.setText("AmneziaWG отключён.")
+                self.save()
+
+            def _stop_awg_fail():
+                self.connecting = False
+                self.sync()
+
+            self.owner._run_async(_stop_awg, _stop_awg_done, on_finally=_stop_awg_fail)
+            return
+
+        if self.proc.state() != QProcess.ProcessState.NotRunning:
+            pid = self.proc.processId()
+            self.proc.terminate()
+            self.status.setText("Останавливается VPN…")
+
+            def _force_kill():
+                if self.proc.state() != QProcess.ProcessState.NotRunning and self.proc.processId() == pid:
+                    self.proc.kill()
+
+            QTimer.singleShot(2000, _force_kill)
+            return
+
+        i = self.list.currentIndex()
+        if i < 0:
+            self.owner._switch_page(getattr(self.owner, "_vpn_tab_index", 6))
+            return
+        if not self.owner._ensure_admin_ui():
+            return
+        p = self.profiles[i]
+        if self.auto_route_sites.isChecked() and p["kind"] not in ("awg", "openvpn"):
+            domains = [
+                d
+                for d in domain_suffixes(self.probe_sites.text())
+                if d not in ("ru", "xn--p1ai") and not d.endswith((".ru", ".xn--p1ai"))
+            ]
+            if not domains:
+                raise ValueError("Добавьте сайты для проверки в разделе «Сайты напрямую».")
+            if len(domains) > 40:
+                raise ValueError("Для автотуннелирования можно проверить до 40 сайтов за подключение.")
+            self.routing_probe = True
+            self.status.setText("Проверяется доступ к сайтам без VPN…")
+            self.sync()
+
+            def after_probe(result):
+                self.routing_probe = False
+                self.sync()
+                if isinstance(result, str):
+                    self.status.setText("Проверка доступности не выполнена: " + result)
+                    return
+                self.guard(lambda: self.start_profile(p, result))
+
+            self.owner._run_async(find_unreachable_sites, after_probe, domains)
+            return
+        self.start_profile(p)
+
+    def diagnostic_state(self):
+        index = self.list.currentIndex()
+        profile = self.profiles[index] if 0 <= index < len(self.profiles) else {}
+        return {
+            "vpn_running": bool(self.awg or self.proc.state() == QProcess.ProcessState.Running),
+            "protocol": profile.get("kind"),
+            "routing": self.route_mode.currentData(),
+            "split": self.split.isChecked(),
+            "adguard": self.adguard.isChecked(),
+        }
+
+    def start_profile(self, p, automatic_sites=None):
+        record("vpn_start_requested", **self.diagnostic_state())
+        if p["kind"] == "awg":
+            source = Path(p["path"])
+            target = source
+            if self.adguard.isChecked():
+                runtime = DATA / "runtime"
+                runtime.mkdir(exist_ok=True)
+                target = runtime / source.name
+                target.write_text(awg_adguard(source.read_text("utf-8-sig")), "utf-8")
+            tunnel_name = Path(p["path"]).stem
+            self.connecting = True
+            self.status.setText("Запускается AmneziaWG…")
+            self.sync()
+
+            def _start_awg():
+                self.awg_cmd("/installtunnelservice", str(target))
+                return tunnel_name
+
+            def _start_awg_done(tname: str):
+                self.awg = tname
+                self.save()
+                QTimer.singleShot(800, lambda name=self.awg: self.check_awg_notice(name))
+
+            def _start_awg_err():
+                if not self.awg:
+                    self.connecting = False
+                    self.sync()
+
+            self.owner._run_async(_start_awg, _start_awg_done, on_finally=_start_awg_err)
+            return
+
+        if p["kind"] == "openvpn":
+            exe = PROGRAMS / "OpenVPN" / "bin" / "openvpn.exe"
+            args = ["--config", p["path"], "--script-security", "1"]
+            raw = Path(p["path"]).read_text("utf-8-sig")
+            check_openvpn(raw)
+            if self.adguard.isChecked():
+                args.extend(["--pull-filter", "ignore", "dhcp-option DNS", "--pull-filter", "ignore", "dns "])
+                for server in ADGUARD_SERVERS:
+                    args.extend(["--dhcp-option", "DNS", server])
+            if re.search(r"(?im)^\s*auth-user-pass[ \t]*$", raw) and "<auth-user-pass>" not in raw.lower():
+                username, ok = QInputDialog.getText(self, "OpenVPN", "Имя пользователя")
+                if not ok:
+                    return
+                password, ok = QInputDialog.getText(self, "OpenVPN", "Пароль", QLineEdit.EchoMode.Password)
+                if not ok:
+                    return
+                self.credential_file = DATA / (uuid4().hex + ".tmp")
+                self.credential_file.write_text(username + "\n" + password + "\n", "utf-8")
+                args.extend(["--auth-user-pass", str(self.credential_file)])
+            self.proc.setWorkingDirectory(p.get("directory", str(Path(p["path"]).parent)))
+        else:
+            exe = resolve_sing_box_exe()
+            if exe is None:
+                msg = "Ядро sing-box.exe не найдено. Нажмите «Скачать / обновить sing-box с GitHub» во вкладке VPN."
+                self.owner._switch_page(getattr(self.owner, "_vpn_tab_index", 6))
+                raise ValueError(msg)
+            candidates = []
+            if self.auto_server.isChecked() and p["kind"] in ("vless", "hysteria", "hysteria2"):
+                candidates = [
+                    profile
+                    for profile in self.profiles
+                    if profile["kind"] == p["kind"] and profile.get("source") == p.get("source")
+                ]
+            target = DATA / "active.json"
+            cfg_payload = config(
+                p,
+                self.split.isChecked(),
+                self.apps.text(),
+                self.networks.text(),
+                sites=",".join(self.data.get("default_direct_sites", DEFAULT_DIRECT_SITES)),
+                site_entries=self.sites.entries,
+                candidates=candidates,
+                automatic_sites=automatic_sites,
+                mode=self.route_mode.currentData(),
+                force_entries=self.force_sites.entries,
+                adguard=self.adguard.isChecked(),
+            )
+            atomic_write_text(target, json.dumps(cfg_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            args = ["run", "-c", str(target)]
+
+        if not exe.exists():
+            self.clear_credentials()
+            raise ValueError("Компонент не установлен: " + str(exe))
+
+        self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.proc.setStandardOutputFile(str(DATA / "vpn.log"))
+        self.proc.start(str(exe), args)
+        if not self.proc.waitForStarted(3000):
+            self.clear_credentials()
+            raise ValueError(self.proc.errorString())
+        self.connecting = True
+        self.status.setText("Запускается VPN…")
+        pid = self.proc.processId()
+        QTimer.singleShot(700, lambda: self.check_start_notice(p["kind"], pid))
+        self.sync()
+
+    def check_start_notice(self, kind, pid, attempt=0):
+        if self.proc.state() != QProcess.ProcessState.Running or self.proc.processId() != pid:
+            return
+        try:
+            with (DATA / "vpn.log").open("rb") as stream:
+                log = stream.read(1024 * 1024)
+        except OSError:
+            log = b""
+        marker, message = {
+            "openvpn": (b"Initialization Sequence Completed", "OpenVPN подключён"),
+            "wireguard": (b"received handshake response", "WireGuard подключён"),
+        }.get(kind, (b"sing-box started", "Интерфейс VPN готов"))
+        searchable_log = log.lower() if kind == "wireguard" else log
+        if marker in searchable_log:
+            if kind == "openvpn":
+                self.clear_credentials()
+            self.finish_connecting(message, True)
+        elif attempt < 36:
+            QTimer.singleShot(700, lambda: self.check_start_notice(kind, pid, attempt + 1))
+        else:
+            if kind == "openvpn":
+                self.clear_credentials()
+            self.finish_connecting("Подключение пока не подтверждено. Подробности в журнале VPN.", False)
+
+    def check_awg_notice(self, name, attempt=0):
+        if self.awg != name or not self.connecting:
+            return
+        try:
+            state = psutil.win_service_get("AmneziaWGTunnel$" + name).status()
+        except (OSError, psutil.Error):
+            state = None
+        if state == "running":
+            self.finish_connecting("Служба AmneziaWG запущена", True)
+        elif attempt < 20:
+            QTimer.singleShot(700, lambda: self.check_awg_notice(name, attempt + 1))
+        else:
+            self.finish_connecting("Служба AmneziaWG пока не подтвердила запуск.", False)
+
+    def finish_connecting(self, message, ok):
+        self.connecting = False
+        self.status.setText(message)
+        self.owner.show_toast(message, "ok" if ok else "warn", 4500)
+        self.sync()
+
+    def clear_credentials(self):
+        if self.credential_file:
+            self.credential_file.unlink(missing_ok=True)
+            self.credential_file = None
+
+    def finished(self, code, *_):
+        self.connecting = False
+        record("vpn_process_exit", exit_code=code, **self.diagnostic_state())
+        self.clear_credentials()
+        self.status.setText(f"Процесс VPN завершён ({code}). Журнал: {DATA / 'vpn.log'}")
+        self.sync()
+
+    def shutdown(self):
+        self.connecting = False
+        if self.awg:
+            try:
+                self.awg_cmd("/uninstalltunnelservice", self.awg)
+                (DATA / "runtime" / f"{self.awg}.conf").unlink(missing_ok=True)
+                self.awg = ""
+                self.save()
+            except Exception:
+                pass
+        if self.proc.state() != QProcess.ProcessState.NotRunning:
+            self.proc.terminate()
+            if not self.proc.waitForFinished(2000):
+                self.proc.kill()
+                self.proc.waitForFinished(1500)
+        self.clear_credentials()

@@ -390,7 +390,7 @@ class TestBackend(unittest.TestCase):
                 self.assertEqual(Path(cfg_mod.detect_tg_proxy_exe()).resolve(), bundled_exe.resolve())
 
     def test_v120_benchmark_helpers_and_sanitized_report(self) -> None:
-        self.assertEqual(APP_VERSION, "2.2.1")
+        self.assertEqual(APP_VERSION, "3.0.0")
 
         quick = bk.select_benchmark_strategies(ZDIR, full=False)
         full = bk.select_benchmark_strategies(ZDIR, full=True)
@@ -773,7 +773,7 @@ class TestBackend(unittest.TestCase):
             clamped = cfg_mod.load_config(cfg_file)
             self.assertEqual(clamped.window_width, 960)
             self.assertEqual(clamped.window_height, 640)
-            self.assertEqual(clamped.last_tab, 5)
+            self.assertEqual(clamped.last_tab, 6)
 
     def test_v207_single_instance_guard(self) -> None:
         import json as _json
@@ -1527,7 +1527,10 @@ class TestBackend(unittest.TestCase):
     def test_v221_mainwindow_headless_startup(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtWidgets import QApplication
+        from zapret_gui import interface_text as it_mod
+        from zapret_gui import theme as theme_mod
         from zapret_gui import ui_main as ui_mod
+        from zapret_gui import vpn_page as vp_mod
 
         app = QApplication.instance() or QApplication([])
         _ = app
@@ -1537,23 +1540,211 @@ class TestBackend(unittest.TestCase):
             live_metrics_enabled=False,
             minimize_to_tray=False,
         )
-        with mock.patch.object(ui_mod, "load_config", return_value=fake_cfg), mock.patch.object(
-            ui_mod, "save_config", return_value=None
-        ), mock.patch.object(ui_mod.MainWindow, "refresh_all", return_value=None):
-            win = ui_mod.MainWindow()
-            try:
-                self.assertTrue(callable(win._refresh_tg_log))
-                for idx in range(6):
-                    win._switch_page(idx)
-                win._timer.stop()
-                win._pulse_timer.stop()
-                if getattr(win, "tray", None) is not None:
-                    win.tray.hide()
-            finally:
-                win._force_quit = True
-                win.close()
-                win.deleteLater()
-                app.processEvents()
+        with tempfile.TemporaryDirectory() as tmp:
+            vpn_tmp = Path(tmp) / "vpn"
+            with mock.patch.object(ui_mod, "load_config", return_value=fake_cfg), mock.patch.object(
+                ui_mod, "save_config", return_value=None
+            ), mock.patch.object(ui_mod.MainWindow, "refresh_all", return_value=None), mock.patch.object(
+                vp_mod, "DATA", vpn_tmp
+            ), mock.patch.object(
+                vp_mod, "STORE", vpn_tmp / "profiles.json"
+            ), mock.patch.object(
+                vp_mod, "LEGACY_DATA", Path(tmp) / "no_legacy"
+            ):
+                win = ui_mod.MainWindow()
+                try:
+                    self.assertTrue(callable(win._refresh_tg_log))
+                    self.assertTrue(hasattr(win, "vpn_page"))
+                    self.assertEqual(win._vpn_tab_index, 6)
+                    for idx in range(7):
+                        win._switch_page(idx)
+                    for th in ("dark", "oled", "indigo", "plum"):
+                        qss = theme_mod.interface_stylesheet(th)
+                        self.assertGreater(len(qss), 100)
+                    for lang in ("en", "tt", "ru"):
+                        app.setProperty("interface_language", lang)
+                        it_mod.translate_widgets(win, lang)
+                    win._timer.stop()
+                    win._pulse_timer.stop()
+                    if getattr(win, "tray", None) is not None:
+                        win.tray.hide()
+                finally:
+                    win._force_quit = True
+                    win.close()
+                    win.deleteLater()
+                    app.processEvents()
+
+    def test_v300_vpn_themes_i18n_and_hardening(self) -> None:
+        import base64
+        import hashlib
+        import io
+        import json
+        import urllib.error
+        import urllib.request
+
+        from zapret_gui import network_diagnostics as nd_mod
+        from zapret_gui import vpn_config as vc_mod
+        from zapret_gui import vpn_page as vp_mod
+
+        # 1. vpn_config parsers & builders
+        wg_raw = (
+            "[Interface]\n"
+            "PrivateKey = AAAA\n"
+            "Address = 10.7.0.2/32\n"
+            "MTU = 1380\n\n"
+            "[Peer]\n"
+            "PublicKey = BBBB\n"
+            "Endpoint = 203.0.113.10:51820\n"
+            "AllowedIPs = 0.0.0.0/0\n"
+            "PersistentKeepalive = 25\n"
+        )
+        wg_node = vc_mod.wireguard(wg_raw)
+        self.assertEqual(wg_node["type"], "wireguard")
+        self.assertEqual(wg_node["mtu"], 1380)
+        self.assertEqual(wg_node["peers"][0]["port"], 51820)
+
+        vless_rel = vc_mod.link(
+            "vless://11111111-1111-1111-1111-111111111111@vpn.example.com:443"
+            "?type=tcp&security=reality&pbk=PUBKEY&sid=ab12&sni=cdn.example.com&fp=chrome#Edge%20Node"
+        )
+        self.assertEqual(vless_rel["kind"], "vless")
+        self.assertEqual(vless_rel["name"], "Edge Node")
+        self.assertTrue(vless_rel["node"]["tls"]["reality"]["enabled"])
+
+        vless_ws = vc_mod.link(
+            "vless://11111111-1111-1111-1111-111111111111@ws.example.com:8443"
+            "?type=ws&path=/ws&host=ws.example.com&security=tls#WS"
+        )
+        self.assertEqual(vless_ws["node"]["transport"]["type"], "ws")
+
+        hy2 = vc_mod.link("hy2://secretpass@hy.example.com:443?sni=hy.example.com&obfs=salamander&obfs-password=op#Hy2")
+        self.assertEqual(hy2["kind"], "hysteria2")
+        self.assertEqual(hy2["node"]["obfs"]["type"], "salamander")
+
+        plain_sub = (
+            "vless://11111111-1111-1111-1111-111111111111@a.example.com:443#N1\n"
+            "hy2://pw@b.example.com:443#N2\n"
+            "invalid://skip\n"
+        )
+        profs_p, skipped_p = vc_mod.subscription(plain_sub)
+        self.assertEqual(len(profs_p), 2)
+        self.assertEqual(skipped_p, 1)
+
+        b64_sub = base64.urlsafe_b64encode(plain_sub.encode("utf-8")).decode("ascii")
+        profs_b, skipped_b = vc_mod.subscription(b64_sub)
+        self.assertEqual(len(profs_b), 2)
+        self.assertEqual(skipped_b, 1)
+
+        self.assertEqual(vc_mod.domain_suffixes("https://Example.COM/path, *.рф"), ["example.com", "xn--p1ai"])
+        with self.assertRaises(ValueError):
+            vc_mod.domain_suffixes("bad host$$$")
+
+        awg_out = vc_mod.awg_adguard("[Interface]\nPrivateKey = k\nDNS = 1.1.1.1\n\n[Peer]\nEndpoint = 1.2.3.4:1\n")
+        self.assertIn("DNS = 94.140.14.14, 94.140.15.15", awg_out)
+        self.assertNotIn("1.1.1.1", awg_out)
+
+        vc_mod.check_openvpn("client\ndev tun\nproto udp\nremote 198.51.100.1 1194\n<ca>\nCERT\n</ca>\n")
+        for bad_ovpn in ("script-security 2\n", "up /tmp/evil.sh\n", "plugin evil.dll\n"):
+            with self.assertRaises(ValueError):
+                vc_mod.check_openvpn(bad_ovpn)
+
+        for mode_val in ("full", "hybrid", "list"):
+            c_out = vc_mod.config(
+                vless_rel,
+                split=True,
+                apps="chrome.exe",
+                networks="10.0.0.0/8",
+                sites="example.org",
+                candidates=[vless_rel, vless_ws] if mode_val == "hybrid" else (),
+                automatic_sites=["blocked.example.com"] if mode_val == "list" else None,
+                mode=mode_val,
+                adguard=True,
+            )
+            self.assertEqual(c_out["inbounds"][0]["interface_name"], "ZapretManager")
+            self.assertEqual(c_out["dns"].get("final"), "adguard")
+            if mode_val == "hybrid":
+                self.assertTrue(any(o.get("type") == "urltest" for o in c_out["outbounds"]))
+
+        # 2. SSRF & redirect safety for subscription download + corrupt profiles resilience
+        self.assertTrue(vp_mod._is_safe_public_https_url("https://sub.example.com/list"))
+        for bad_url in (
+            "http://sub.example.com/list",
+            "https://127.0.0.1/list",
+            "https://192.168.1.1/list",
+            "https://localhost/list",
+            "https://printer.local/list",
+        ):
+            self.assertFalse(vp_mod._is_safe_public_https_url(bad_url))
+        rhandler = vp_mod._SafeSubRedirectHandler()
+        sub_req = urllib.request.Request("https://sub.example.com/list")
+        with self.assertRaises(urllib.error.URLError):
+            rhandler.redirect_request(sub_req, None, 302, "Found", {}, "https://127.0.0.1/secret")
+
+        # 3. download_sing_box_from_github repo pinning, sha256 verification & atomic ZIP install
+        fake_sb_bytes = b"MZ" + b"\x00" * (1024 * 1024 + 64)
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w") as zf:
+            zf.writestr("sing-box-1.14.8-windows-amd64/sing-box.exe", fake_sb_bytes)
+        good_zip_bytes = zip_buf.getvalue()
+        good_sha = hashlib.sha256(good_zip_bytes).hexdigest()
+
+        bad_api = json.dumps(
+            {
+                "tag_name": "v1.14.8",
+                "assets": [
+                    {
+                        "name": "sing-box-1.14.8-windows-amd64.zip",
+                        "browser_download_url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.8/sing-box-1.14.8-windows-amd64.zip",
+                        "digest": f"sha256:{'0' * 64}",
+                    }
+                ],
+            }
+        ).encode("utf-8")
+        with mock.patch.object(bk, "_http_get_bytes", side_effect=[bad_api, good_zip_bytes]):
+            ok_bad_sb, msg_bad_sb = vp_mod.download_sing_box_from_github()
+        self.assertFalse(ok_bad_sb)
+        self.assertIn("SHA-256", msg_bad_sb)
+
+        good_api = json.dumps(
+            {
+                "tag_name": "v1.14.8",
+                "assets": [
+                    {
+                        "name": "sing-box-1.14.8-windows-amd64.zip",
+                        "browser_download_url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.8/sing-box-1.14.8-windows-amd64.zip",
+                        "digest": f"sha256:{good_sha}",
+                    }
+                ],
+            }
+        ).encode("utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            vpn_tmp = Path(tmp) / "vpn"
+            with mock.patch.object(vp_mod, "DATA", vpn_tmp), mock.patch.object(
+                bk, "_http_get_bytes", side_effect=[good_api, good_zip_bytes]
+            ):
+                ok_good_sb, _ = vp_mod.download_sing_box_from_github()
+            self.assertTrue(ok_good_sb)
+            self.assertEqual((vpn_tmp / "bin" / "sing-box.exe").read_bytes(), fake_sb_bytes)
+            self.assertEqual((vpn_tmp / "bin" / "sing-box-version.txt").read_text(encoding="utf-8").strip(), "1.14.8")
+
+        # 4. network_diagnostics JSONL + AdGuard DoH provider + config theme/language/last_tab
+        with tempfile.TemporaryDirectory() as tmp:
+            diag_file = Path(tmp) / "net.jsonl"
+            with mock.patch.object(nd_mod, "DIAGNOSTICS", diag_file):
+                self.assertTrue(nd_mod.record("unit_test_event", ok=True))
+            line = json.loads(diag_file.read_text(encoding="utf-8").strip())
+            self.assertEqual(line["event"], "unit_test_event")
+            self.assertTrue(line["ok"])
+
+            self.assertIn("adguard", bk.DOH_PROVIDERS)
+
+            cfg_p = Path(tmp) / "app_config.json"
+            c_obj = cfg_mod.AppConfig(zapret_dir=ZDIR, theme="indigo", language="tt", last_tab=6)
+            cfg_mod.save_config(c_obj, cfg_p)
+            c_loaded = cfg_mod.load_config(cfg_p)
+            self.assertEqual(c_loaded.theme, "indigo")
+            self.assertEqual(c_loaded.language, "tt")
+            self.assertEqual(c_loaded.last_tab, 6)
 
 
 if __name__ == "__main__":

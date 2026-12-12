@@ -890,6 +890,10 @@ def create_nav_icon(name: str, color: str = "#8B97A8", size: int = 18, badge: bo
         p.drawLine(QPointF(12, 4), QPointF(12, 15.5))
         p.drawPolyline(QPolygonF([QPointF(7.5, 11.2), QPointF(12, 15.8), QPointF(16.5, 11.2)]))
         p.drawPolyline(QPolygonF([QPointF(5, 16.5), QPointF(5, 19.5), QPointF(19, 19.5), QPointF(19, 16.5)]))
+    elif name == "vpn":
+        p.drawRoundedRect(QRectF(5.5, 10.5, 13.0, 9.5), 2.5, 2.5)
+        p.drawArc(QRectF(8.0, 4.5, 8.0, 11.0), 0, 180 * 16)
+        p.drawEllipse(QPointF(12.0, 15.2), 1.4, 1.4)
 
     if badge:
         p.setBrush(QColor("#10B981"))
@@ -947,3 +951,69 @@ def create_app_icon(active: bool = True) -> QIcon:
 
     p.end()
     return QIcon(pix)
+
+
+def interface_stylesheet(theme: str) -> str:
+    color_themes = {
+        "indigo": {
+            "#090B0E": "#0C1120",
+            "#0E1116": "#11192D",
+            "#131821": "#18223A",
+            "#0D1016": "#121C31",
+            "#161B24": "#202E4A",
+            "#171D28": "#202E4A",
+            "#10B981": "#819BFF",
+            "#34D399": "#9EB4FF",
+            "#6EE7B7": "#B4C3FF",
+            "#1E4D3B": "#465FAD",
+            "#10241E": "#1E2B53",
+        },
+        "plum": {
+            "#090B0E": "#130D16",
+            "#0E1116": "#1D1320",
+            "#131821": "#25192A",
+            "#0D1016": "#1E1522",
+            "#161B24": "#2D2033",
+            "#171D28": "#302338",
+            "#10B981": "#D9A2EA",
+            "#34D399": "#E3B6F1",
+            "#6EE7B7": "#EAC8F4",
+            "#1E4D3B": "#704A7D",
+            "#10241E": "#36213B",
+        },
+    }
+    if theme in color_themes:
+        stylesheet = DARK_QSS
+        for original, color in color_themes[theme].items():
+            stylesheet = stylesheet.replace(original, color)
+        return stylesheet
+    if theme != "oled":
+        return DARK_QSS
+    palette = {
+        "#090B0E": "#000000",
+        "#0E1116": "#000000",
+        "#0B0E12": "#000000",
+        "#0D1016": "#000000",
+        "#0F131A": "#060606",
+        "#0B0F14": "#000000",
+        "#131821": "#080808",
+        "#131820": "#080808",
+        "#12161D": "#080808",
+        "#161B24": "#111111",
+        "#171D28": "#111111",
+        "#1C222B": "#272727",
+        "#283344": "#303030",
+        "#090C10": "#000000",
+    }
+    stylesheet = DARK_QSS
+    for normal, oled in palette.items():
+        stylesheet = stylesheet.replace(normal, oled)
+    return (
+        stylesheet
+        + """
+#Sidebar, #ScrollPage, QMainWindow, QDialog, QScrollArea {
+    background-color: #000000;
+}
+QLabel { background-color: transparent; }
+"""
+    )

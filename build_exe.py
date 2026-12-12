@@ -20,12 +20,14 @@ from zapret_gui.backend import get_local_version
 ASSETS_DIR = ROOT / "assets"
 VENDOR_ZAPRET_DIR = ROOT / "vendor" / "zapret-2.0.0"
 VENDOR_TG_PROXY_DIR = ROOT / "vendor" / "tg-proxy"
+VENDOR_VPN_DIR = ROOT / "vendor" / "vpn"
 DIST_DIR = ROOT / "dist"
 STAGE_DIST_DIR = ROOT / "build" / "dist_stage"
 APP_DIR = STAGE_DIST_DIR / "ZapretManager"
 FINAL_APP_DIR = DIST_DIR / "ZapretManager"
 BUNDLED_ZAPRET_DIR = APP_DIR / "zapret"
 BUNDLED_TG_PROXY_DIR = APP_DIR / "tg-proxy"
+BUNDLED_VPN_DIR = APP_DIR / "vpn"
 ZIP_PATH = DIST_DIR / f"ZapretManager-v{APP_VERSION}-portable.zip"
 SHA256_PATH = DIST_DIR / "SHA256SUMS.txt"
 ALLOWED_TEMPLATE_LINES = {
@@ -182,8 +184,10 @@ def write_readme(target_dir: Path) -> None:
         "   затем «Установить / Переустановить службу». Для временного включения VPN есть «Пауза (VPN)».\n"
         "4. Для Telegram Desktop: откройте вкладку «TG WS Proxy», нажмите «Запустить»,\n"
         "   а затем «Открыть в Telegram (tg://proxy)» для подключения в 1 клик.\n"
-        "5. При проблемах откройте «Диагностика и тесты»: там есть настройка DoH в 1 клик,\n"
-        "   проверка конфликтов и кнопка «Скопировать отчёт».\n"
+        "5. Для VPN (VLESS, Hysteria2, WireGuard, AmneziaWG, OpenVPN + AdGuard DNS):\n"
+        "   откройте вкладку «VPN». Ядро sing-box можно скачать с GitHub прямо в приложении.\n"
+        "6. В настройках доступны 4 темы оформления и 3 языка (RU/EN/TT), а при проблемах —\n"
+        "   «Диагностика и тесты» (DoH Cloudflare/AdGuard/Quad9/Google и сетевой журнал).\n"
     )
     (target_dir / "README.txt").write_text(readme_text, encoding="utf-8")
 
@@ -214,6 +218,15 @@ def bundle_tg_proxy() -> None:
     ver_file = VENDOR_TG_PROXY_DIR / "version.txt"
     if ver_file.is_file():
         shutil.copy2(ver_file, BUNDLED_TG_PROXY_DIR / "version.txt")
+
+
+def bundle_vpn() -> None:
+    sb = VENDOR_VPN_DIR / "sing-box.exe"
+    if BUNDLED_VPN_DIR.exists():
+        shutil.rmtree(BUNDLED_VPN_DIR)
+    if sb.is_file():
+        BUNDLED_VPN_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(sb, BUNDLED_VPN_DIR / "sing-box.exe")
 
 
 def prune_qt_bloat(app_dir: Path) -> tuple[int, int]:
@@ -342,7 +355,7 @@ def sync_app_dir(src_dir: Path, dst_dir: Path) -> tuple[bool, list[str]]:
             except PermissionError:
                 return False, [fname]
 
-    for subname in ("zapret", "tg-proxy"):
+    for subname in ("zapret", "tg-proxy", "vpn"):
         sub_src = src_dir / subname
         sub_dst = dst_dir / subname
         if not sub_src.is_dir():
@@ -400,6 +413,7 @@ def build() -> None:
 
     bundle_zapret()
     bundle_tg_proxy()
+    bundle_vpn()
     write_readme(APP_DIR)
     verify_privacy(APP_DIR)
 

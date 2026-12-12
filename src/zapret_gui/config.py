@@ -211,6 +211,8 @@ class AppConfig:
     window_y: Optional[int] = None
     last_tab: int = 0
     live_metrics_enabled: bool = True
+    theme: str = "dark"
+    language: str = "ru"
 
 
 def _clamp_int(val: Any, default: int, min_val: int, max_val: int) -> int:
@@ -273,8 +275,10 @@ def load_config(path: Path = CONFIG_PATH) -> AppConfig:
             window_height=_clamp_int(raw.get("window_height"), 780, 640, 2160),
             window_x=_optional_int(raw.get("window_x")),
             window_y=_optional_int(raw.get("window_y")),
-            last_tab=_clamp_int(raw.get("last_tab"), 0, 0, 5),
+            last_tab=_clamp_int(raw.get("last_tab"), 0, 0, 6),
             live_metrics_enabled=bool(raw.get("live_metrics_enabled", True)),
+            theme=str(raw.get("theme")) if raw.get("theme") in ("dark", "oled", "indigo", "plum") else "dark",
+            language=str(raw.get("language")) if raw.get("language") in ("ru", "en", "tt") else "ru",
         )
         changed = False
         if not cfg.zapret_dir or not _is_valid_zapret_dir(Path(cfg.zapret_dir)):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import os
 import threading
 import webbrowser
 from pathlib import Path
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QFileDialog,
+    QFormLayout,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -51,8 +53,11 @@ from .config import (
     save_config,
 )
 from .help_content import HELP_SECTIONS, TOOLTIPS
-from .theme import DARK_QSS, ZapretStyle, create_app_icon, create_nav_icon
+from .interface_text import translate_widgets
+from .network_diagnostics import DIAGNOSTICS as NET_DIAG_PATH, test_network
+from .theme import ZapretStyle, create_app_icon, create_nav_icon, interface_stylesheet
 from .ui_dialogs import AutoStrategyDialog, BrowserScanDialog, _detach_running_thread
+from .vpn_page import DATA as VPN_DATA, VpnPage
 from .widgets import (
     Card,
     CollapsibleLogDrawer,
@@ -98,15 +103,22 @@ class MainWindow(QMainWindow):
         self._status_poll_busy = False
         self._tg_poll_busy = False
         self._refresh_all_busy = False
+        self._vpn_tab_index = 6
+
+        if app is not None:
+            app.setProperty("interface_language", self.cfg.language)
 
         self.setWindowTitle(f"Zapret Manager v{APP_VERSION}")
         self.setMinimumSize(960, 640)
         self.resize(self.cfg.window_width, self.cfg.window_height)
         self._restore_window_position()
-        self.setStyleSheet(DARK_QSS)
+        self.setStyleSheet(interface_stylesheet(self.cfg.theme))
         self.setWindowIcon(create_app_icon(True))
 
         self._build_ui()
+        if self.cfg.language != "ru":
+            translate_widgets(self, self.cfg.language)
+            self.vpn_page.sync()
         self.toast = ToastBanner(self)
         self._setup_shortcuts()
         self._setup_tray()
@@ -141,6 +153,7 @@ class MainWindow(QMainWindow):
         ("lists", "Списки и исключения"),
         ("diag", "Диагностика и тесты"),
         ("help", "Справка по функциям"),
+        ("vpn", "VPN"),
     ]
 
     # ------------------------------------------------------------------ UI Build
@@ -154,7 +167,7 @@ class MainWindow(QMainWindow):
         # Sidebar
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(240)
+        sidebar.setFixedWidth(252)
         sb_lay = QVBoxLayout(sidebar)
         sb_lay.setContentsMargins(14, 18, 14, 14)
         sb_lay.setSpacing(8)
@@ -274,6 +287,8 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self._build_page_lists())
         self.stack.addWidget(self._build_page_diag())
         self.stack.addWidget(self._build_page_help())
+        self.vpn_page = VpnPage(self, self.btn_home_vpn)
+        self._vpn_tab_index = self.stack.addWidget(self._wrap_scroll(self.vpn_page))
 
     def _wrap_scroll(self, inner: QWidget) -> QScrollArea:
         inner.setObjectName("ScrollPage")
@@ -435,6 +450,18 @@ class MainWindow(QMainWindow):
         top_hdr.addWidget(btn_quick_test)
         top_hdr.addWidget(btn_refresh)
         lay.addLayout(top_hdr)
+
+        self.btn_home_vpn = QPushButton("Включить VPN")
+        self.btn_home_vpn.setMinimumHeight(54)
+        self.btn_home_vpn.setObjectName("PrimaryBtn")
+        self.btn_home_vpn.setStyleSheet("font-size: 15px; font-weight: 600;")
+        lay.addWidget(self.btn_home_vpn)
+        self.vpn_start_progress = QProgressBar()
+        self.vpn_start_progress.setRange(0, 0)
+        self.vpn_start_progress.setTextVisible(False)
+        self.vpn_start_progress.setFixedHeight(7)
+        self.vpn_start_progress.hide()
+        lay.addWidget(self.vpn_start_progress)
 
         # App Self-Update Banner (hidden by default)
         self.banner_app_update, self.lbl_app_banner_update, self.btn_app_banner_update_now = self._build_update_banner(
@@ -682,6 +709,28 @@ class MainWindow(QMainWindow):
         hdr = QLabel("Настройки Zapret 2.0.0")
         hdr.setObjectName("PageTitle")
         lay.addWidget(hdr)
+
+        appearance = Card()
+        appearance.add_header("Внешний вид")
+        app_form = QFormLayout()
+        self.theme_choice = QComboBox()
+        self.theme_choice.addItem("Тёмная", "dark")
+        self.theme_choice.addItem("Чёрная OLED", "oled")
+        self.theme_choice.addItem("Индиго", "indigo")
+        self.theme_choice.addItem("Сливовая", "plum")
+        self.theme_choice.setProperty("translate_items", True)
+        self.theme_choice.setCurrentIndex(max(0, self.theme_choice.findData(self.cfg.theme)))
+        self.language_choice = QComboBox()
+        self.language_choice.addItem("Русский", "ru")
+        self.language_choice.addItem("English", "en")
+        self.language_choice.addItem("Татарча", "tt")
+        self.language_choice.setCurrentIndex(max(0, self.language_choice.findData(self.cfg.language)))
+        app_form.addRow("Цветовая тема", self.theme_choice)
+        app_form.addRow("Язык интерфейса", self.language_choice)
+        appearance.root.addLayout(app_form)
+        self.theme_choice.currentIndexChanged.connect(self._apply_appearance)
+        self.language_choice.currentIndexChanged.connect(self._apply_appearance)
+        lay.addWidget(appearance)
 
         # Dirty banner
         self.banner_reinstall = QFrame()
@@ -1246,6 +1295,17 @@ class MainWindow(QMainWindow):
         diag_btns.addWidget(btn_copy_report)
         diag_card.root.addLayout(diag_btns)
 
+        net_row = QHBoxLayout()
+        net_row.setSpacing(8)
+        self.btn_network_log = QPushButton("Собрать сетевой журнал")
+        self.btn_network_log.clicked.connect(self._collect_network_log)
+        btn_open_net_log = QPushButton("Открыть сетевой журнал")
+        btn_open_net_log.clicked.connect(self._open_network_log)
+        net_row.addWidget(self.btn_network_log)
+        net_row.addWidget(btn_open_net_log)
+        net_row.addStretch()
+        diag_card.root.addLayout(net_row)
+
         self.diag_box = TableWithEmptyState(
             ["Проверка", "Статус", "Детали"],
             "Нажмите «Запустить диагностику», чтобы проверить WinDivert, службу BFE, конфликты VPN и настройки DNS.",
@@ -1262,6 +1322,7 @@ class MainWindow(QMainWindow):
         doh_row.addWidget(QLabel("Шифрованный DNS (Windows 11 DoH):"))
         self.combo_doh = QComboBox()
         self.combo_doh.addItem("Cloudflare (1.1.1.1)", "cloudflare")
+        self.combo_doh.addItem("AdGuard DNS (94.140.14.14)", "adguard")
         self.combo_doh.addItem("Quad9 (9.9.9.9)", "quad9")
         self.combo_doh.addItem("Google (8.8.8.8)", "google")
         btn_apply_doh = QPushButton("Включить DoH")
@@ -1491,7 +1552,7 @@ class MainWindow(QMainWindow):
 
         sub = QLabel(
             "Подробное описание функций Zapret 2.0.0 и рекомендаций для вашего ПК. "
-            "Хоткеи: Ctrl+1..6 — вкладки, F5 — обновить, Ctrl+S — сохранить, Ctrl+F — поиск."
+            "Хоткеи: Ctrl+1..7 — вкладки, F5 — обновить, Ctrl+S — сохранить, Ctrl+F — поиск."
         )
         sub.setObjectName("MutedText")
         sub.setWordWrap(True)
@@ -1585,6 +1646,8 @@ class MainWindow(QMainWindow):
         self._timer.stop()
         if hasattr(self, "_pulse_timer"):
             self._pulse_timer.stop()
+        if hasattr(self, "vpn_page"):
+            self.vpn_page.shutdown()
 
         for w in list(self._workers):
             for sig in (w.finished_ok, w.failed, w.finished):
@@ -1769,6 +1832,45 @@ class MainWindow(QMainWindow):
     def _on_tray_toggle(self, checked: bool) -> None:
         self.cfg.minimize_to_tray = checked
         save_config(self.cfg)
+
+    def _apply_appearance(self, _index: int = 0) -> None:
+        self.cfg.theme = str(self.theme_choice.currentData() or "dark")
+        self.cfg.language = str(self.language_choice.currentData() or "ru")
+        app = QApplication.instance()
+        if app is not None:
+            app.setProperty("interface_language", self.cfg.language)
+        self.setStyleSheet(interface_stylesheet(self.cfg.theme))
+        translate_widgets(self, self.cfg.language)
+        if hasattr(self, "vpn_page"):
+            self.vpn_page._refresh_singbox_status()
+            self.vpn_page.sync()
+        save_config(self.cfg)
+
+    def _collect_network_log(self) -> None:
+        def _done(result: tuple[int, int, bool]) -> None:
+            answered, total, saved = result
+            self.show_toast(
+                f"Ответили {answered} из {total}. Журнал сохранён."
+                if saved
+                else "Не удалось записать диагностический журнал.",
+                "ok" if saved else "error",
+                5500,
+            )
+
+        self._run_async(
+            test_network,
+            _done,
+            self.vpn_page.diagnostic_state(),
+            VPN_DATA / "active.json",
+            busy_btn=self.btn_network_log,
+            busy_text="Проверяются сайты…",
+        )
+
+    def _open_network_log(self) -> None:
+        if NET_DIAG_PATH.is_file():
+            os.startfile(NET_DIAG_PATH)
+        else:
+            self.show_toast("Сначала соберите сетевой журнал.", "info", 4200)
 
     def _on_relaunch_admin(self) -> None:
         if bk.relaunch_as_admin():

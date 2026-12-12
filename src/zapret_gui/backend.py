@@ -2657,6 +2657,7 @@ def copy_zapret_to_safe_dir(
 # ------------------------------------------------------------------ Windows 11 DoH
 DOH_PROVIDERS: dict[str, tuple[str, tuple[str, str], str]] = {
     "cloudflare": ("Cloudflare (1.1.1.1)", ("1.1.1.1", "1.0.0.1"), "https://cloudflare-dns.com/dns-query"),
+    "adguard": ("AdGuard DNS (94.140.14.14)", ("94.140.14.14", "94.140.15.15"), "https://dns.adguard-dns.com/dns-query"),
     "quad9": ("Quad9 (9.9.9.9)", ("9.9.9.9", "149.112.112.112"), "https://dns.quad9.net/dns-query"),
     "google": ("Google (8.8.8.8)", ("8.8.8.8", "8.8.4.4"), "https://dns.google/dns-query"),
 }
