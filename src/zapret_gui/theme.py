@@ -894,6 +894,12 @@ def create_nav_icon(name: str, color: str = "#8B97A8", size: int = 18, badge: bo
         p.drawRoundedRect(QRectF(5.5, 10.5, 13.0, 9.5), 2.5, 2.5)
         p.drawArc(QRectF(8.0, 4.5, 8.0, 11.0), 0, 180 * 16)
         p.drawEllipse(QPointF(12.0, 15.2), 1.4, 1.4)
+    elif name == "trash":
+        p.drawLine(QPointF(4.5, 6.5), QPointF(19.5, 6.5))
+        p.drawPolyline(QPolygonF([QPointF(9.2, 6.5), QPointF(9.2, 4.2), QPointF(14.8, 4.2), QPointF(14.8, 6.5)]))
+        p.drawRoundedRect(QRectF(6.5, 6.5, 11.0, 13.2), 1.8, 1.8)
+        p.drawLine(QPointF(10.0, 10.2), QPointF(10.0, 16.2))
+        p.drawLine(QPointF(14.0, 10.2), QPointF(14.0, 16.2))
 
     if badge:
         p.setBrush(QColor("#10B981"))

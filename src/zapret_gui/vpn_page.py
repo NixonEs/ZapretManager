@@ -47,9 +47,11 @@ from .exception_list import ExceptionList
 from .interface_text import tr
 from .network_diagnostics import record
 from .process_picker import ProcessPicker
+from .theme import create_nav_icon
 from .vpn_config import (
     ADGUARD_SERVERS,
     DEFAULT_DIRECT_SITES,
+    amneziawg,
     awg_adguard,
     check_openvpn,
     config,
@@ -63,10 +65,8 @@ DATA = _LOCAL_APPDATA / "ZapretManager" / "vpn"
 STORE = DATA / "profiles.json"
 LEGACY_DATA = _LOCAL_APPDATA / "SuperManager" / "vpn"
 PROGRAMS = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
-SING_BOX_GITHUB_API_LATEST = "https://api.github.com/repos/SagerNet/sing-box/releases/latest"
-AMNEZIAWG_GITHUB_API_LATEST = (
-    "https://api.github.com/repos/amnezia-vpn/amneziawg-windows-client/releases/latest"
-)
+SING_BOX_GITHUB_API_LATEST = "https://api.github.com/repos/Leadaxe/sing-box-lx/releases/latest"
+SING_BOX_REPO_PREFIX = "Leadaxe/sing-box-lx"
 
 
 def _is_safe_public_https_url(url: str) -> bool:
@@ -156,89 +156,56 @@ def resolve_amneziawg_exe() -> Optional[Path]:
     return None
 
 
-def download_and_install_amneziawg_from_github() -> tuple[bool, str]:
-    if not bk.is_admin():
-        return False, "Для установки AmneziaWG нужны права администратора."
+def get_sing_box_flavor(exe_path: Optional[Path] = None) -> str:
+    sb = exe_path or resolve_sing_box_exe()
+    if sb is None:
+        return ""
+    meta_file = sb.parent / "sing-box-meta.json"
+    if meta_file.is_file():
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(meta, dict):
+                flav = str(meta.get("flavor") or "").strip()
+                if flav:
+                    return flav
+        except (OSError, ValueError):
+            pass
+    return "sing-box"
+
+
+def sing_box_supports_awg() -> bool:
+    sb = resolve_sing_box_exe()
+    return sb is not None and get_sing_box_flavor(sb) == "sing-box-lx"
+
+
+def delete_downloaded_sing_box() -> tuple[bool, str]:
+    bin_dir = DATA / "bin"
+    target = bin_dir / "sing-box.exe"
+    if not target.is_file():
+        return False, "Скачанное ядро VPN не найдено."
+    for fn in ("sing-box.exe", "libcronet.dll", "sing-box-version.txt", "sing-box-meta.json"):
+        p = bin_dir / fn
+        if p.is_file():
+            try:
+                p.unlink()
+            except OSError as exc:
+                return False, f"Не удалось удалить {fn}: {exc}"
+    return True, "Скачанное ядро sing-box-lx удалено."
+
+
+def _write_bytes_atomic(target: Path, payload: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.stem}_", suffix=".tmp", dir=str(target.parent))
     try:
-        raw = bk._http_get_bytes(
-            AMNEZIAWG_GITHUB_API_LATEST,
-            timeout=15,
-            extra_headers={"Accept": "application/vnd.github+json"},
-            require_trusted_host=True,
-        )
-        data = json.loads(raw.decode("utf-8", errors="ignore"))
-    except Exception as exc:
-        return False, f"Не удалось получить список релизов AmneziaWG: {exc}"
-
-    tag = str(data.get("tag_name") or "").strip() if isinstance(data, dict) else ""
-    assets = data.get("assets", []) if isinstance(data, dict) else []
-    selected_asset = None
-    fallback_asset = None
-    for asset in assets:
-        if not isinstance(asset, dict):
-            continue
-        name = str(asset.get("name") or "").lower()
-        dl = str(asset.get("browser_download_url") or "")
-        if not name.endswith(".msi"):
-            continue
-        if not bk.is_trusted_download_url(dl, repo_prefix="amnezia-vpn/amneziawg-windows-client"):
-            continue
-        if "amd64" in name:
-            selected_asset = asset
-            break
-        if "x64" in name and fallback_asset is None:
-            fallback_asset = asset
-
-    chosen = selected_asset or fallback_asset
-    if not chosen:
-        return False, "В последнем релизе amnezia-vpn/amneziawg-windows-client не найден MSI-установщик amd64."
-
-    dl_url = str(chosen.get("browser_download_url") or "")
-    expected_sha256 = ""
-    dig = str(chosen.get("digest") or "").strip()
-    m_dig = re.fullmatch(r"sha256:([0-9a-fA-F]{64})", dig, re.IGNORECASE)
-    if m_dig:
-        expected_sha256 = m_dig.group(1).lower()
-
-    try:
-        payload = bk._http_get_bytes(dl_url, timeout=120, require_trusted_host=True)
-    except Exception as exc:
-        return False, f"Ошибка скачивания AmneziaWG: {exc}"
-
-    if len(payload) < 512 * 1024 or not payload.startswith(b"\xd0\xcf\x11\xe0"):
-        return False, "Скачанный файл AmneziaWG не является корректным MSI-установщиком."
-    if expected_sha256 and not bk.verify_sha256_bytes(payload, expected_sha256):
-        return False, "Контрольная сумма SHA-256 установщика AmneziaWG не совпала."
-
-    stage_dir = bk._create_secure_staging_dir(prefix="awg_inst_")
-    msi_path = stage_dir / "amneziawg-amd64.msi"
-    try:
-        msi_path.write_bytes(payload)
-        proc = subprocess.run(
-            [
-                bk._system_exe("msiexec.exe"),
-                "/i",
-                str(msi_path),
-                "/qn",
-                "/norestart",
-                "DO_NOT_LAUNCH=1",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=180,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-    except Exception as exc:
-        return False, f"Не удалось запустить установку AmneziaWG: {exc}"
-    finally:
-        shutil.rmtree(stage_dir, ignore_errors=True)
-
-    ver_clean = tag.lstrip("vV") or "latest"
-    if proc.returncode == 0:
-        return True, f"Клиент AmneziaWG ({ver_clean}) установлен."
-    if proc.returncode == 3010:
-        return True, f"Клиент AmneziaWG ({ver_clean}) установлен (для драйвера может потребоваться перезагрузка)."
-    return False, f"Ошибка установки AmneziaWG (код {proc.returncode})."
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(payload)
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def download_sing_box_from_github() -> tuple[bool, str]:
@@ -251,9 +218,9 @@ def download_sing_box_from_github() -> tuple[bool, str]:
         )
         data = json.loads(raw.decode("utf-8", errors="ignore"))
     except Exception as exc:
-        return False, f"Не удалось получить список релизов sing-box: {exc}"
+        return False, f"Не удалось получить список релизов sing-box-lx: {exc}"
 
-    tag = str(data.get("tag_name") or "").strip()
+    tag = str(data.get("tag_name") or "").strip() if isinstance(data, dict) else ""
     assets = data.get("assets", []) if isinstance(data, dict) else []
     selected_asset = None
     fallback_asset = None
@@ -262,9 +229,9 @@ def download_sing_box_from_github() -> tuple[bool, str]:
             continue
         name = str(asset.get("name") or "").lower()
         dl = str(asset.get("browser_download_url") or "")
-        if not (name.startswith("sing-box-") and name.endswith("-windows-amd64.zip")):
+        if not (name.startswith("sing-box") and name.endswith("-windows-amd64.zip")):
             continue
-        if not bk.is_trusted_download_url(dl, repo_prefix="SagerNet/sing-box"):
+        if not bk.is_trusted_download_url(dl, repo_prefix=SING_BOX_REPO_PREFIX):
             continue
         if "legacy" in name:
             if fallback_asset is None:
@@ -275,7 +242,7 @@ def download_sing_box_from_github() -> tuple[bool, str]:
 
     chosen = selected_asset or fallback_asset
     if not chosen:
-        return False, "В последнем релизе SagerNet/sing-box не найден архив windows-amd64.zip."
+        return False, f"В последнем релизе {SING_BOX_REPO_PREFIX} не найден архив windows-amd64.zip."
 
     dl_url = str(chosen.get("browser_download_url") or "")
     expected_sha256 = ""
@@ -287,54 +254,55 @@ def download_sing_box_from_github() -> tuple[bool, str]:
     try:
         payload = bk._http_get_bytes(dl_url, timeout=90, require_trusted_host=True)
     except Exception as exc:
-        return False, f"Ошибка скачивания sing-box: {exc}"
+        return False, f"Ошибка скачивания sing-box-lx: {exc}"
 
     if len(payload) < 1024 or not payload.startswith(b"PK"):
-        return False, "Скачанный файл sing-box не является корректным ZIP-архивом."
+        return False, "Скачанный файл sing-box-lx не является корректным ZIP-архивом."
     if expected_sha256 and not bk.verify_sha256_bytes(payload, expected_sha256):
-        return False, "Контрольная сумма SHA-256 архива sing-box не совпала."
+        return False, "Контрольная сумма SHA-256 архива sing-box-lx не совпала."
 
     exe_bytes: Optional[bytes] = None
+    cronet_bytes: Optional[bytes] = None
     try:
         with zipfile.ZipFile(io.BytesIO(payload), "r") as zf:
             bad = zf.testzip()
             if bad is not None:
-                return False, f"Архив sing-box повреждён (файл {bad})."
+                return False, f"Архив sing-box-lx повреждён (файл {bad})."
             for member in zf.infolist():
                 norm = member.filename.replace("\\", "/")
                 if norm.startswith("/") or ".." in Path(member.filename).parts:
-                    return False, f"Небезопасный путь в архиве sing-box: {member.filename}"
+                    return False, f"Небезопасный путь в архиве sing-box-lx: {member.filename}"
                 low_norm = norm.lower()
                 if low_norm == "sing-box.exe" or low_norm.endswith("/sing-box.exe"):
                     exe_bytes = zf.read(member)
-                    break
+                elif low_norm == "libcronet.dll" or low_norm.endswith("/libcronet.dll"):
+                    cronet_bytes = zf.read(member)
     except Exception as exc:
-        return False, f"Ошибка распаковки архива sing-box: {exc}"
+        return False, f"Ошибка распаковки архива sing-box-lx: {exc}"
 
     if not exe_bytes or len(exe_bytes) < 1024 * 1024 or not exe_bytes.startswith(b"MZ"):
         return False, "В архиве не найден корректный бинарник sing-box.exe."
 
     bin_dir = DATA / "bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
     target = bin_dir / "sing-box.exe"
-    fd, tmp_name = tempfile.mkstemp(prefix=".sing-box_", suffix=".exe.tmp", dir=str(bin_dir))
     try:
-        with os.fdopen(fd, "wb") as fp:
-            fp.write(exe_bytes)
-        os.replace(tmp_name, target)
+        _write_bytes_atomic(target, exe_bytes)
+        if cronet_bytes and cronet_bytes.startswith(b"MZ"):
+            _write_bytes_atomic(bin_dir / "libcronet.dll", cronet_bytes)
     except Exception as exc:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
         return False, f"Не удалось сохранить sing-box.exe: {exc}"
 
     ver_clean = tag.lstrip("vV") or "latest"
     try:
         atomic_write_text(bin_dir / "sing-box-version.txt", ver_clean + "\n", encoding="utf-8")
+        atomic_write_text(
+            bin_dir / "sing-box-meta.json",
+            json.dumps({"flavor": "sing-box-lx", "version": ver_clean}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
     except OSError:
         pass
-    return True, f"Ядро sing-box {tag or ver_clean} установлено в {target}."
+    return True, f"Ядро sing-box-lx ({ver_clean}) установлено в {target}."
 
 
 def download(url):
@@ -459,23 +427,20 @@ class VpnPage(QWidget):
         core_row.setSpacing(8)
         self.lbl_singbox = QLabel()
         self.lbl_singbox.setWordWrap(True)
-        self.btn_dl_singbox = QPushButton(tr("Скачать / обновить sing-box с GitHub"))
+        self.btn_dl_singbox = QPushButton(tr("Скачать ядро с GitHub"))
         self.btn_dl_singbox.setObjectName("AccentBtn")
         self.btn_dl_singbox.clicked.connect(self._on_download_singbox)
+        self.btn_del_singbox = QPushButton()
+        self.btn_del_singbox.setObjectName("DangerBtn")
+        self.btn_del_singbox.setIcon(create_nav_icon("trash", "#F87171", 16))
+        self.btn_del_singbox.setIconSize(QSize(16, 16))
+        self.btn_del_singbox.setFixedWidth(40)
+        self.btn_del_singbox.setToolTip(tr("Удалить ядро"))
+        self.btn_del_singbox.clicked.connect(self._on_delete_singbox)
         core_row.addWidget(self.lbl_singbox, 1)
         core_row.addWidget(self.btn_dl_singbox)
+        core_row.addWidget(self.btn_del_singbox)
         layout.addLayout(core_row)
-
-        awg_row = QHBoxLayout()
-        awg_row.setSpacing(8)
-        self.lbl_awg_core = QLabel()
-        self.lbl_awg_core.setWordWrap(True)
-        self.btn_install_awg = QPushButton(tr("Установить AmneziaWG с GitHub"))
-        self.btn_install_awg.setObjectName("AccentBtn")
-        self.btn_install_awg.clicked.connect(self._on_install_awg)
-        awg_row.addWidget(self.lbl_awg_core, 1)
-        awg_row.addWidget(self.btn_install_awg)
-        layout.addLayout(awg_row)
 
         self.active_profile = QLabel()
         self.active_profile.setWordWrap(True)
@@ -634,69 +599,85 @@ class VpnPage(QWidget):
         if app is not None:
             app.aboutToQuit.connect(self.shutdown)
         self._refresh_singbox_status()
-        self._refresh_awg_status()
         self.rebuild_profiles(reveal=True)
         self.sync()
 
     def _refresh_singbox_status(self) -> None:
         sb = resolve_sing_box_exe()
+        downloaded_dir = (DATA / "bin").resolve()
         if sb is None:
-            self.lbl_singbox.setText(f"{tr('Ядро sing-box')}: не найдено (нужно для VLESS / Hysteria2 / WireGuard)")
+            self.lbl_singbox.setText(
+                f"{tr('Ядро VPN (sing-box-lx)')}: не установлено (VLESS / Hysteria2 / WireGuard / AmneziaWG)"
+            )
             self.lbl_singbox.setStyleSheet("color: #FCD34D;")
+            self.btn_dl_singbox.setText(tr("Скачать ядро с GitHub"))
+            self.btn_dl_singbox.setEnabled(True)
+            self.btn_del_singbox.hide()
             return
+
         ver_file = sb.parent / "sing-box-version.txt"
         ver = ""
         if ver_file.is_file():
             ver = ver_file.read_text(encoding="utf-8", errors="ignore").strip()
         label = f"v{ver}" if ver else "готов"
-        self.lbl_singbox.setText(f"{tr('Ядро sing-box')}: {label} ({sb})")
-        self.lbl_singbox.setStyleSheet("color: #6EE7B7;")
+        flavor = get_sing_box_flavor(sb)
+        is_downloaded = sb.parent == downloaded_dir
+
+        if flavor == "sing-box-lx":
+            self.lbl_singbox.setText(f"{tr('Ядро VPN (sing-box-lx)')}: {label} ({sb})")
+            self.lbl_singbox.setStyleSheet("color: #6EE7B7;")
+            self.btn_dl_singbox.setText(tr("Установлено"))
+            self.btn_dl_singbox.setEnabled(False)
+        else:
+            self.lbl_singbox.setText(
+                f"Ядро sing-box: {label} — обновите до sing-box-lx для гибрида на AmneziaWG"
+            )
+            self.lbl_singbox.setStyleSheet("color: #FCD34D;")
+            self.btn_dl_singbox.setText(tr("Обновить до sing-box-lx"))
+            self.btn_dl_singbox.setEnabled(True)
+
+        self.btn_del_singbox.setVisible(is_downloaded)
+        self.btn_del_singbox.setEnabled(is_downloaded)
+        self.btn_del_singbox.setToolTip(tr("Удалить ядро"))
 
     def _on_download_singbox(self) -> None:
         def _done(res: tuple[bool, str]) -> None:
             ok, msg = res
             self._refresh_singbox_status()
+            self.sync()
             self.status.setText(msg)
             self.owner.log(msg)
             self.owner.show_toast(msg, "ok" if ok else "error", 5000)
             if not ok:
-                QMessageBox.warning(self, "sing-box", msg)
+                QMessageBox.warning(self, "sing-box-lx", msg)
 
         self.owner._run_async(
             download_sing_box_from_github,
             _done,
             busy_btn=self.btn_dl_singbox,
-            busy_text="Скачивание sing-box…",
+            busy_text="Скачивание sing-box-lx…",
+            on_finally=self._refresh_singbox_status,
         )
 
-    def _refresh_awg_status(self) -> None:
-        awg_exe = resolve_amneziawg_exe()
-        if awg_exe is None:
-            self.lbl_awg_core.setText(f"{tr('Ядро AmneziaWG')}: не установлено (нужно только для .conf AmneziaWG)")
-            self.lbl_awg_core.setStyleSheet("color: #FCD34D;")
+    def _on_delete_singbox(self) -> None:
+        if self.awg or self.proc.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.warning(self, tr("Удалить ядро"), "Сначала отключите VPN перед удалением ядра.")
             return
-        self.lbl_awg_core.setText(f"{tr('Ядро AmneziaWG')}: установлен ({awg_exe})")
-        self.lbl_awg_core.setStyleSheet("color: #6EE7B7;")
-
-    def _on_install_awg(self) -> None:
-        if not self.owner._ensure_admin_ui():
+        if (
+            QMessageBox.question(
+                self,
+                tr("Удалить ядро"),
+                "Удалить скачанное ядро VPN (sing-box-lx) из локальной папки?",
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
             return
-
-        def _done(res: tuple[bool, str]) -> None:
-            ok, msg = res
-            self._refresh_awg_status()
-            self.status.setText(msg)
-            self.owner.log(msg)
-            self.owner.show_toast(msg, "ok" if ok else "error", 5500)
-            if not ok:
-                QMessageBox.warning(self, "AmneziaWG", msg)
-
-        self.owner._run_async(
-            download_and_install_amneziawg_from_github,
-            _done,
-            busy_btn=self.btn_install_awg,
-            busy_text="Установка AmneziaWG…",
-        )
+        ok, msg = delete_downloaded_sing_box()
+        self._refresh_singbox_status()
+        self.sync()
+        self.status.setText(msg)
+        self.owner.log(msg)
+        self.owner.show_toast(msg, "ok" if ok else "warn", 4200)
 
     def profile_tab(self, title):
         panel = QWidget()
@@ -809,15 +790,25 @@ class VpnPage(QWidget):
 
     def edit_wireguard(self):
         index = self.list.currentIndex()
-        if index < 0 or self.profiles[index]["kind"] != "wireguard":
+        awg_via_sb = sing_box_supports_awg()
+        if index < 0:
+            return
+        profile = self.profiles[index]
+        kind = profile["kind"]
+        if not (kind == "wireguard" or (kind == "awg" and awg_via_sb)):
             return
 
-        profile = self.profiles[index]
-        node = profile["node"]
-        current = node.get("mtu", 1280)
-        imported = profile.get("imported_mtu", current)
+        if kind == "wireguard":
+            node = profile["node"]
+            current = node.get("mtu", 1280)
+            imported = profile.get("imported_mtu", current)
+        else:
+            parsed_awg = amneziawg(Path(profile["path"]).read_text("utf-8-sig"))
+            imported = profile.get("imported_mtu", parsed_awg.get("mtu", 1280))
+            current = profile.get("mtu", imported)
+
         dialog = QDialog(self)
-        dialog.setWindowTitle("Расширенные настройки WireGuard")
+        dialog.setWindowTitle("Расширенные настройки профиля")
         dialog.setMinimumWidth(420)
         layout = QFormLayout(dialog)
         layout.addRow("Профиль", QLabel(profile["name"]))
@@ -837,7 +828,7 @@ class VpnPage(QWidget):
         reset.clicked.connect(lambda: mtu.setValue(imported))
         layout.addRow(reset)
 
-        hint = QLabel("MTU применяется к WireGuard и виртуальному интерфейсу sing-box при следующем подключении.")
+        hint = QLabel("MTU применяется к WireGuard/AmneziaWG и виртуальному интерфейсу sing-box при следующем подключении.")
         hint.setWordWrap(True)
         layout.addRow(hint)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
@@ -849,7 +840,10 @@ class VpnPage(QWidget):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
-        updated = {**profile, "node": {**node, "mtu": mtu.value()}, "imported_mtu": imported}
+        if kind == "wireguard":
+            updated = {**profile, "node": {**profile["node"], "mtu": mtu.value()}, "imported_mtu": imported}
+        else:
+            updated = {**profile, "mtu": mtu.value(), "imported_mtu": imported}
         self.profiles[index] = updated
         try:
             self.save()
@@ -919,12 +913,30 @@ class VpnPage(QWidget):
         if other is not None and other.data(Qt.ItemDataRole.UserRole) != index:
             with QSignalBlocker(other_list):
                 other_list.setCurrentRow(-1)
-        wireguard_selected = 0 <= index < len(self.profiles) and self.profiles[index]["kind"] == "wireguard"
-        self.advanced.setEnabled(wireguard_selected and not running)
+        awg_via_sb = sing_box_supports_awg()
+        sel_kind = self.profiles[index]["kind"] if 0 <= index < len(self.profiles) else ""
+        can_edit_mtu = sel_kind == "wireguard" or (sel_kind == "awg" and awg_via_sb)
+        self.advanced.setEnabled(can_edit_mtu and not running)
         self.advanced.setToolTip(
-            "Настроить MTU выбранного профиля" if wireguard_selected else "Выберите профиль WireGuard"
+            "Настроить MTU выбранного профиля" if can_edit_mtu else "Выберите профиль WireGuard или AmneziaWG (с sing-box-lx)"
         )
-        supports_rules = index < 0 or index >= len(self.profiles) or self.profiles[index]["kind"] not in ("awg", "openvpn")
+        supports_rules = (
+            index < 0
+            or index >= len(self.profiles)
+            or (sel_kind != "openvpn" and (sel_kind != "awg" or awg_via_sb))
+        )
+        if not supports_rules:
+            if sel_kind == "awg":
+                self.lbl_rules_notice.setText(
+                    "Нажмите «Скачать ядро с GitHub» (sing-box-lx) или «Обновить до sing-box-lx» выше — "
+                    "и для AmneziaWG тоже заработают Гибрид · Zapret + VPN, 91 прямой российский домен, "
+                    "исключения по приложениям и AdGuard DoH."
+                )
+            else:
+                self.lbl_rules_notice.setText(
+                    "Для профилей OpenVPN маршруты задаются внутри .ovpn. "
+                    "Доменная маршрутизация, гибрид и исключения приложений работают в sing-box-lx."
+                )
         self.lbl_rules_notice.setVisible(not supports_rules)
         self.split.setEnabled(supports_rules)
         self.route_mode.setEnabled(supports_rules)
@@ -1071,7 +1083,8 @@ class VpnPage(QWidget):
         if not self.owner._ensure_admin_ui():
             return
         p = self.profiles[i]
-        if self.auto_route_sites.isChecked() and p["kind"] not in ("awg", "openvpn"):
+        allow_precheck = p["kind"] != "openvpn" and (p["kind"] != "awg" or sing_box_supports_awg())
+        if self.auto_route_sites.isChecked() and allow_precheck:
             domains = [
                 d
                 for d in domain_suffixes(self.probe_sites.text())
@@ -1110,7 +1123,12 @@ class VpnPage(QWidget):
 
     def start_profile(self, p, automatic_sites=None):
         record("vpn_start_requested", **self.diagnostic_state())
-        if p["kind"] == "awg":
+        if p["kind"] == "awg" and not sing_box_supports_awg():
+            if resolve_amneziawg_exe() is None:
+                raise ValueError(
+                    "Чтобы запускать AmneziaWG (включая гибридный режим и 91 российский домен), "
+                    "нажмите «Скачать ядро с GitHub» / «Обновить до sing-box-lx» вверху вкладки VPN."
+                )
             source = Path(p["path"])
             target = source
             if self.adguard.isChecked():
@@ -1163,19 +1181,25 @@ class VpnPage(QWidget):
         else:
             exe = resolve_sing_box_exe()
             if exe is None:
-                msg = "Ядро sing-box.exe не найдено. Нажмите «Скачать / обновить sing-box с GitHub» во вкладке VPN."
+                msg = "Ядро sing-box-lx не найдено. Нажмите «Скачать ядро с GitHub» во вкладке VPN."
                 self.owner._switch_page(getattr(self.owner, "_vpn_tab_index", 6))
                 raise ValueError(msg)
+            run_profile = p
+            if p["kind"] == "awg":
+                awg_node = amneziawg(Path(p["path"]).read_text("utf-8-sig"))
+                if p.get("mtu"):
+                    awg_node["mtu"] = int(p["mtu"])
+                run_profile = {**p, "node": awg_node}
             candidates = []
-            if self.auto_server.isChecked() and p["kind"] in ("vless", "hysteria", "hysteria2"):
+            if self.auto_server.isChecked() and run_profile["kind"] in ("vless", "hysteria", "hysteria2"):
                 candidates = [
                     profile
                     for profile in self.profiles
-                    if profile["kind"] == p["kind"] and profile.get("source") == p.get("source")
+                    if profile["kind"] == run_profile["kind"] and profile.get("source") == run_profile.get("source")
                 ]
             target = DATA / "active.json"
             cfg_payload = config(
-                p,
+                run_profile,
                 self.split.isChecked(),
                 self.apps.text(),
                 self.networks.text(),
@@ -1217,6 +1241,7 @@ class VpnPage(QWidget):
         marker, message = {
             "openvpn": (b"Initialization Sequence Completed", "OpenVPN подключён"),
             "wireguard": (b"received handshake response", "WireGuard подключён"),
+            "awg": (b"sing-box started", "AmneziaWG (sing-box-lx) подключён"),
         }.get(kind, (b"sing-box started", "Интерфейс VPN готов"))
         searchable_log = log.lower() if kind == "wireguard" else log
         if marker in searchable_log:

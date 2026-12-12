@@ -390,7 +390,7 @@ class TestBackend(unittest.TestCase):
                 self.assertEqual(Path(cfg_mod.detect_tg_proxy_exe()).resolve(), bundled_exe.resolve())
 
     def test_v120_benchmark_helpers_and_sanitized_report(self) -> None:
-        self.assertEqual(APP_VERSION, "3.0.1")
+        self.assertEqual(APP_VERSION, "3.1.0")
 
         quick = bk.select_benchmark_strategies(ZDIR, full=False)
         full = bk.select_benchmark_strategies(ZDIR, full=True)
@@ -1690,11 +1690,11 @@ class TestBackend(unittest.TestCase):
 
         bad_api = json.dumps(
             {
-                "tag_name": "v1.14.8",
+                "tag_name": "v1.14.9",
                 "assets": [
                     {
-                        "name": "sing-box-1.14.8-windows-amd64.zip",
-                        "browser_download_url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.8/sing-box-1.14.8-windows-amd64.zip",
+                        "name": "sing-box-1.14.9-windows-amd64.zip",
+                        "browser_download_url": "https://github.com/Leadaxe/sing-box-lx/releases/download/v1.14.9/sing-box-1.14.9-windows-amd64.zip",
                         "digest": f"sha256:{'0' * 64}",
                     }
                 ],
@@ -1707,11 +1707,11 @@ class TestBackend(unittest.TestCase):
 
         good_api = json.dumps(
             {
-                "tag_name": "v1.14.8",
+                "tag_name": "v1.14.9",
                 "assets": [
                     {
-                        "name": "sing-box-1.14.8-windows-amd64.zip",
-                        "browser_download_url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.8/sing-box-1.14.8-windows-amd64.zip",
+                        "name": "sing-box-1.14.9-windows-amd64.zip",
+                        "browser_download_url": "https://github.com/Leadaxe/sing-box-lx/releases/download/v1.14.9/sing-box-1.14.9-windows-amd64.zip",
                         "digest": f"sha256:{good_sha}",
                     }
                 ],
@@ -1720,12 +1720,19 @@ class TestBackend(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             vpn_tmp = Path(tmp) / "vpn"
             with mock.patch.object(vp_mod, "DATA", vpn_tmp), mock.patch.object(
+                vp_mod, "get_app_dir", return_value=Path(tmp) / "empty_app"
+            ), mock.patch.object(
                 bk, "_http_get_bytes", side_effect=[good_api, good_zip_bytes]
             ):
                 ok_good_sb, _ = vp_mod.download_sing_box_from_github()
-            self.assertTrue(ok_good_sb)
-            self.assertEqual((vpn_tmp / "bin" / "sing-box.exe").read_bytes(), fake_sb_bytes)
-            self.assertEqual((vpn_tmp / "bin" / "sing-box-version.txt").read_text(encoding="utf-8").strip(), "1.14.8")
+                self.assertTrue(ok_good_sb)
+                self.assertEqual((vpn_tmp / "bin" / "sing-box.exe").read_bytes(), fake_sb_bytes)
+                self.assertEqual((vpn_tmp / "bin" / "sing-box-version.txt").read_text(encoding="utf-8").strip(), "1.14.9")
+                self.assertTrue(vp_mod.sing_box_supports_awg())
+                ok_del, _ = vp_mod.delete_downloaded_sing_box()
+                self.assertTrue(ok_del)
+                self.assertFalse((vpn_tmp / "bin" / "sing-box.exe").exists())
+                self.assertFalse(vp_mod.sing_box_supports_awg())
 
         # 4. network_diagnostics JSONL + AdGuard DoH provider + config theme/language/last_tab
         with tempfile.TemporaryDirectory() as tmp:
@@ -1746,72 +1753,62 @@ class TestBackend(unittest.TestCase):
             self.assertEqual(c_loaded.language, "tt")
             self.assertEqual(c_loaded.last_tab, 6)
 
-    def test_v301_awg_installer_and_direct_sites_ux(self) -> None:
-        import hashlib
+    def test_v310_singbox_lx_awg_hybrid_and_no_jitter(self) -> None:
         import json
-        import subprocess
         from PySide6.QtWidgets import QApplication
         from zapret_gui import ui_main as ui_mod
+        from zapret_gui import vpn_config as vc_mod
         from zapret_gui import vpn_page as vp_mod
 
-        # 1. Non-admin rejected cleanly
-        with mock.patch.object(bk, "is_admin", return_value=False):
-            ok_na, msg_na = vp_mod.download_and_install_amneziawg_from_github()
-        self.assertFalse(ok_na)
-        self.assertIn("администратор", msg_na)
+        # 1. amneziawg parser + sing-box-lx hybrid config generation
+        awg_raw = (
+            "[Interface]\n"
+            "PrivateKey = PRIV\n"
+            "Address = 10.8.0.2/32\n"
+            "MTU = 1360\n"
+            "Jc = 6\n"
+            "Jmin = 50\n"
+            "Jmax = 1000\n"
+            "S1 = 44\n"
+            "S2 = 66\n"
+            "S3 = 12\n"
+            "S4 = 24\n"
+            "H1 = 1001\n"
+            "H2 = 1002-1099\n"
+            "H3 = 2003\n"
+            "H4 = 2004\n"
+            "I1 = <b 0x1234>\n\n"
+            "[Peer]\n"
+            "PublicKey = PUB\n"
+            "Endpoint = 203.0.113.20:51820\n"
+            "AllowedIPs = 0.0.0.0/0\n"
+        )
+        awg_node = vc_mod.amneziawg(awg_raw)
+        self.assertEqual(awg_node["jc"], 6)
+        self.assertEqual(awg_node["jmin"], 50)
+        self.assertEqual(awg_node["jmax"], 1000)
+        self.assertEqual(awg_node["s1"], 44)
+        self.assertEqual(awg_node["s4"], 24)
+        self.assertEqual(awg_node["h1"], 1001)
+        self.assertEqual(awg_node["h2"], "1002-1099")
+        self.assertEqual(awg_node["i1"], "<b 0x1234>")
 
-        # 2. SHA-256 mismatch rejected, valid MSI triggers msiexec.exe /qn /norestart DO_NOT_LAUNCH=1
-        msi_bytes = b"\xd0\xcf\x11\xe0" + b"\x00" * (600 * 1024)
-        good_sha = hashlib.sha256(msi_bytes).hexdigest()
-        bad_api = json.dumps(
-            {
-                "tag_name": "v3.1.0",
-                "assets": [
-                    {
-                        "name": "amneziawg-amd64-3.1.0.msi",
-                        "browser_download_url": "https://github.com/amnezia-vpn/amneziawg-windows-client/releases/download/v3.1.0/amneziawg-amd64-3.1.0.msi",
-                        "digest": f"sha256:{'f' * 64}",
-                    }
-                ],
-            }
-        ).encode("utf-8")
-        with mock.patch.object(bk, "is_admin", return_value=True), mock.patch.object(
-            bk, "_http_get_bytes", side_effect=[bad_api, msi_bytes]
-        ):
-            ok_bad, msg_bad = vp_mod.download_and_install_amneziawg_from_github()
-        self.assertFalse(ok_bad)
-        self.assertIn("SHA-256", msg_bad)
+        awg_cfg = vc_mod.config(
+            {"name": "MyAWG", "kind": "awg", "node": awg_node},
+            split=True,
+            apps="game.exe",
+            networks="",
+            sites=",".join(vc_mod.DEFAULT_DIRECT_SITES),
+            mode="hybrid",
+            adguard=True,
+        )
+        self.assertEqual(awg_cfg["endpoints"][0]["jc"], 6)
+        self.assertEqual(awg_cfg["dns"].get("final"), "adguard")
+        self.assertTrue(any(r.get("process_name") == ["game.exe"] for r in awg_cfg["route"]["rules"]))
+        self.assertTrue(any("ru" in r.get("domain_suffix", []) for r in awg_cfg["route"]["rules"]))
 
-        good_api = json.dumps(
-            {
-                "tag_name": "v3.1.0",
-                "assets": [
-                    {
-                        "name": "amneziawg-amd64-3.1.0.msi",
-                        "browser_download_url": "https://github.com/amnezia-vpn/amneziawg-windows-client/releases/download/v3.1.0/amneziawg-amd64-3.1.0.msi",
-                        "digest": f"sha256:{good_sha}",
-                    }
-                ],
-            }
-        ).encode("utf-8")
-        fake_res = subprocess.CompletedProcess(["msiexec.exe"], 0, "", "")
-        with tempfile.TemporaryDirectory() as st_tmp:
-            st_dir = Path(st_tmp) / "awg_stage"
-            st_dir.mkdir()
-            with mock.patch.object(bk, "is_admin", return_value=True), mock.patch.object(
-                bk, "_create_secure_staging_dir", return_value=st_dir
-            ), mock.patch.object(
-                bk, "_http_get_bytes", side_effect=[good_api, msi_bytes]
-            ), mock.patch.object(vp_mod.subprocess, "run", return_value=fake_res) as run_mock:
-                ok_ok, msg_ok = vp_mod.download_and_install_amneziawg_from_github()
-        self.assertTrue(ok_ok, msg_ok)
-        args_used = run_mock.call_args.args[0]
-        self.assertEqual(Path(args_used[0]).name.lower(), "msiexec.exe")
-        self.assertIn("/qn", args_used)
-        self.assertIn("/norestart", args_used)
-        self.assertIn("DO_NOT_LAUNCH=1", args_used)
-
-        # 3. AWG profile shows rules notice & disables rule_mode, while keeping default_sites enabled
+        # 2. Headless UI: single core button disabled+trash when sing-box-lx installed,
+        #    AWG gets full hybrid routing, and silent polls never flash busy_bar
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         app = QApplication.instance() or QApplication([])
         _ = app
@@ -1823,7 +1820,8 @@ class TestBackend(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as tmp:
             vpn_tmp = Path(tmp) / "vpn"
-            vpn_tmp.mkdir()
+            bin_tmp = vpn_tmp / "bin"
+            bin_tmp.mkdir(parents=True)
             (vpn_tmp / "profiles.json").write_text(
                 json.dumps(
                     {
@@ -1833,6 +1831,9 @@ class TestBackend(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            (vpn_tmp / "awg.conf").write_text(awg_raw, encoding="utf-8")
+
+            # Case A: sing-box-lx NOT installed -> dl enabled, trash hidden, notice visible, default_sites still enabled
             with mock.patch.object(ui_mod, "load_config", return_value=fake_cfg), mock.patch.object(
                 ui_mod, "save_config", return_value=None
             ), mock.patch.object(ui_mod.MainWindow, "refresh_all", return_value=None), mock.patch.object(
@@ -1841,12 +1842,40 @@ class TestBackend(unittest.TestCase):
                 vp_mod, "STORE", vpn_tmp / "profiles.json"
             ), mock.patch.object(
                 vp_mod, "LEGACY_DATA", Path(tmp) / "no_legacy"
+            ), mock.patch.object(
+                vp_mod, "get_app_dir", return_value=Path(tmp) / "empty_app"
             ):
                 win = ui_mod.MainWindow()
                 try:
+                    self.assertTrue(win.vpn_page.btn_dl_singbox.isEnabled())
+                    self.assertTrue(win.vpn_page.btn_del_singbox.isHidden())
                     self.assertFalse(win.vpn_page.lbl_rules_notice.isHidden())
                     self.assertFalse(win.vpn_page.route_mode.isEnabled())
                     self.assertTrue(win.vpn_page.default_sites.isEnabled())
+
+                    # Silent poll never activates busy_bar
+                    win.busy_bar.hide()
+                    with mock.patch.object(ui_mod.WorkerThread, "start", return_value=None):
+                        win._run_async(lambda: 1, lambda _r: None, show_busy=False)
+                        self.assertTrue(win.busy_bar.isHidden())
+                        win._run_async(lambda: 2, lambda _r: None, show_busy=True)
+                        self.assertFalse(win.busy_bar.isHidden())
+                    win._workers.clear()
+                    win._busy_workers.clear()
+
+                    # Case B: sing-box-lx installed -> dl disabled ("Установлено"), trash visible, AWG rules enabled!
+                    (bin_tmp / "sing-box.exe").write_bytes(b"MZ")
+                    (bin_tmp / "sing-box-version.txt").write_text("1.14.9\n", encoding="utf-8")
+                    (bin_tmp / "sing-box-meta.json").write_text('{"flavor":"sing-box-lx"}', encoding="utf-8")
+                    win.vpn_page._refresh_singbox_status()
+                    win.vpn_page.sync()
+                    self.assertFalse(win.vpn_page.btn_dl_singbox.isEnabled())
+                    self.assertFalse(win.vpn_page.btn_del_singbox.isHidden())
+                    self.assertTrue(win.vpn_page.btn_del_singbox.isEnabled())
+                    self.assertTrue(win.vpn_page.lbl_rules_notice.isHidden())
+                    self.assertTrue(win.vpn_page.route_mode.isEnabled())
+                    self.assertTrue(win.vpn_page.advanced.isEnabled())
+
                     win._timer.stop()
                     win._pulse_timer.stop()
                     if getattr(win, "tray", None) is not None:

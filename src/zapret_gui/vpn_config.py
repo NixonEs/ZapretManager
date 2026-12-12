@@ -56,7 +56,7 @@ def wireguard(text):
         if peer.get("PersistentKeepalive"):
             item["persistent_keepalive_interval"] = int(peer["PersistentKeepalive"])
         peers.append(item)
-    return dict(
+    node = dict(
         type="wireguard",
         tag="vpn",
         address=values(interface["Address"]),
@@ -64,6 +64,22 @@ def wireguard(text):
         mtu=int(interface.get("MTU", 1280)),
         peers=peers,
     )
+    for key in ("jc", "jmin", "jmax", "s1", "s2", "s3", "s4"):
+        raw_val = (interface.get(key) or "").strip()
+        if raw_val:
+            node[key] = int(raw_val)
+    for key in ("h1", "h2", "h3", "h4"):
+        raw_val = (interface.get(key) or "").strip()
+        if raw_val:
+            node[key] = int(raw_val) if raw_val.isdigit() else raw_val
+    for key in ("i1", "i2", "i3", "i4", "i5"):
+        raw_val = (interface.get(key) or "").strip()
+        if raw_val:
+            node[key] = raw_val
+    return node
+
+
+amneziawg = wireguard
 
 
 def link(raw):
@@ -207,7 +223,7 @@ def config(
     adguard=False,
     force_entries=(),
 ):
-    wg = profile["kind"] == "wireguard"
+    wg = profile["kind"] in ("wireguard", "awg")
     rules = []
     if split:
         domains = domain_suffixes(sites)

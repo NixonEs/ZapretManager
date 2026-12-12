@@ -86,6 +86,7 @@ class MainWindow(QMainWindow):
 
         self.cfg: AppConfig = load_config()
         self._workers: list[WorkerThread] = []
+        self._busy_workers: list[WorkerThread] = []
         self._loading_lists = False
         self._pending_hosts_remote = ""
         self._pending_app_release: bk.AppReleaseInfo | None = None
@@ -264,18 +265,25 @@ class MainWindow(QMainWindow):
 
         outer.addWidget(sidebar)
 
-        # Right panel: slim busy indicator + stacked pages
+        # Right panel: slim fixed-height busy indicator slot + stacked pages
         right_panel = QWidget()
         right_lay = QVBoxLayout(right_panel)
         right_lay.setContentsMargins(0, 0, 0, 0)
         right_lay.setSpacing(0)
+
+        busy_slot = QWidget()
+        busy_slot.setFixedHeight(3)
+        busy_slot_lay = QVBoxLayout(busy_slot)
+        busy_slot_lay.setContentsMargins(0, 0, 0, 0)
+        busy_slot_lay.setSpacing(0)
 
         self.busy_bar = QProgressBar()
         self.busy_bar.setObjectName("BusyBar")
         self.busy_bar.setTextVisible(False)
         self.busy_bar.setRange(0, 0)
         self.busy_bar.hide()
-        right_lay.addWidget(self.busy_bar)
+        busy_slot_lay.addWidget(self.busy_bar)
+        right_lay.addWidget(busy_slot)
 
         self.stack = QStackedWidget()
         right_lay.addWidget(self.stack, 1)
@@ -1701,11 +1709,14 @@ class MainWindow(QMainWindow):
         busy_btns: list[QPushButton] | None = None,
         busy_text: str | None = None,
         on_finally: Callable[[], None] | None = None,
+        show_busy: bool = True,
     ) -> None:
         worker = WorkerThread(fn, *args)
         self._workers.append(worker)
-        if hasattr(self, "busy_bar"):
-            self.busy_bar.show()
+        if show_busy:
+            self._busy_workers.append(worker)
+            if hasattr(self, "busy_bar"):
+                self.busy_bar.show()
 
         tracked_btns: list[QPushButton] = []
         if busy_btn is not None:
@@ -1759,7 +1770,9 @@ class MainWindow(QMainWindow):
             _finish_finally()
             if worker in self._workers:
                 self._workers.remove(worker)
-            if hasattr(self, "busy_bar") and not self._workers:
+            if worker in self._busy_workers:
+                self._busy_workers.remove(worker)
+            if hasattr(self, "busy_bar") and not self._busy_workers:
                 self.busy_bar.hide()
             worker.deleteLater()
 
@@ -1843,7 +1856,6 @@ class MainWindow(QMainWindow):
         translate_widgets(self, self.cfg.language)
         if hasattr(self, "vpn_page"):
             self.vpn_page._refresh_singbox_status()
-            self.vpn_page._refresh_awg_status()
             self.vpn_page.sync()
         save_config(self.cfg)
 
@@ -1946,6 +1958,7 @@ class MainWindow(QMainWindow):
             self.cfg.zapret_dir,
             self.cfg.tg_proxy_exe,
             on_finally=_clear,
+            show_busy=False,
         )
 
     def _apply_status_snapshot(self, snap: dict[str, Any]) -> None:
@@ -2218,6 +2231,7 @@ class MainWindow(QMainWindow):
             busy_btn=self.btn_diag_pulse if manual else None,
             busy_text="Замер...",
             on_finally=lambda: setattr(self, "_pulse_busy", False),
+            show_busy=manual,
         )
 
     def _refresh_tg_status_only(self) -> None:
@@ -2233,6 +2247,7 @@ class MainWindow(QMainWindow):
             lambda res: self._apply_tg_status_ui(res[0], res[1]),
             self.cfg.tg_proxy_exe,
             on_finally=lambda: setattr(self, "_tg_poll_busy", False),
+            show_busy=False,
         )
 
     def _apply_tg_status_ui(self, tst: tg.TgProxyStatus, stats: dict[str, str]) -> None:
@@ -2471,6 +2486,7 @@ class MainWindow(QMainWindow):
             self.cfg.zapret_dir,
             self.cfg.tg_proxy_exe,
             on_finally=lambda: setattr(self, "_refresh_all_busy", False),
+            show_busy=False,
         )
 
     def _render_strategy_history(self, entries: list[dict[str, Any]]) -> None:
@@ -3040,6 +3056,7 @@ class MainWindow(QMainWindow):
         self._run_async(
             bk.get_latest_app_release,
             lambda rel: self._apply_app_release_info(rel, silent=True),
+            show_busy=False,
         )
 
     def _on_check_app_github(self) -> None:
@@ -3138,6 +3155,7 @@ class MainWindow(QMainWindow):
             bk.get_latest_release_info,
             lambda rel: self._apply_release_info(rel, silent=True),
             self.cfg.zapret_dir,
+            show_busy=False,
         )
 
     def _on_open_release_page(self) -> None:
@@ -3389,6 +3407,7 @@ class MainWindow(QMainWindow):
             tg.get_latest_tg_release,
             lambda rel: self._apply_tg_release_info(rel, silent=True),
             self.cfg.tg_proxy_exe,
+            show_busy=False,
         )
 
     def _on_tg_check_updates(self) -> None:
