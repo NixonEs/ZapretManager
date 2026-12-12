@@ -1112,6 +1112,35 @@ def _extract_service_zapret_dir(image_path: str) -> str:
     return m.group(1).strip() if m else ""
 
 
+def _files_identical(src_file: Path, dst_file: Path) -> bool:
+    """Return True if dst_file exists with identical size and SHA-256 digest."""
+    if not dst_file.is_file():
+        return False
+    try:
+        if src_file.stat().st_size != dst_file.stat().st_size:
+            return False
+        return _sha256_file(src_file) == _sha256_file(dst_file)
+    except OSError:
+        return False
+
+
+def _copy_tree_skip_identical(src_dir: Path, dst_dir: Path) -> None:
+    """Copy directory tree recursively while skipping identical files (avoids overwriting locked drivers)."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for root, dirs, files in os.walk(src_dir):
+        rel = Path(root).relative_to(src_dir)
+        cur_dst = dst_dir / rel
+        cur_dst.mkdir(parents=True, exist_ok=True)
+        for d in dirs:
+            (cur_dst / d).mkdir(parents=True, exist_ok=True)
+        for fn in files:
+            src_file = Path(root) / fn
+            dst_file = cur_dst / fn
+            if _files_identical(src_file, dst_file):
+                continue
+            shutil.copy2(src_file, dst_file)
+
+
 def sync_zapret_to_system_service_dir(
     src_zdir: str,
     dst_dir: Optional[Path] = None,
@@ -1148,8 +1177,8 @@ def sync_zapret_to_system_service_dir(
             dst_item = dst / item.name
             if item.is_dir():
                 if item.name.lower() in ("bin", "lua", "lists", "utils"):
-                    shutil.copytree(item, dst_item, dirs_exist_ok=True)
-            elif item.is_file():
+                    _copy_tree_skip_identical(item, dst_item)
+            elif item.is_file() and not _files_identical(item, dst_item):
                 shutil.copy2(item, dst_item)
 
         resolved_dst = str(dst.resolve())

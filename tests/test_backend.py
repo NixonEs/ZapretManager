@@ -356,7 +356,7 @@ class TestBackend(unittest.TestCase):
                 self.assertEqual(Path(cfg_mod.detect_tg_proxy_exe()).resolve(), bundled_exe.resolve())
 
     def test_v120_benchmark_helpers_and_sanitized_report(self) -> None:
-        self.assertEqual(APP_VERSION, "2.1.1")
+        self.assertEqual(APP_VERSION, "2.1.2")
 
         quick = bk.select_benchmark_strategies(ZDIR, full=False)
         full = bk.select_benchmark_strategies(ZDIR, full=True)
@@ -1072,6 +1072,57 @@ class TestBackend(unittest.TestCase):
         self.assertIn("def reject(self)", ui_src)
         self.assertIn("def _stop_worker_safely(", ui_src)
         self.assertIn("self._quit_app()", ui_src)
+
+    def test_v212_hotfix_tg_unelevated_and_sync(self) -> None:
+        # 1. start_tg_proxy passes creation_flags WITHOUT DETACHED_PROCESS to _launch_unelevated
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_exe = Path(tmp) / "TgWsProxy_windows.exe"
+            fake_exe.write_bytes(b"MZ")
+            with mock.patch.object(bk, "is_admin", return_value=True), mock.patch.object(
+                tg, "get_tg_pids", side_effect=[[], [(4321, str(fake_exe))]]
+            ), mock.patch.object(
+                tg, "_launch_unelevated", return_value=(True, "")
+            ) as de_mock, mock.patch.object(
+                tg, "check_port_listening", return_value=True
+            ), mock.patch.object(tg, "TG_CONFIG_FILE", Path(tmp) / "tg.json"), mock.patch.object(
+                tg, "TG_APPDATA_DIR", Path(tmp)
+            ):
+                (Path(tmp) / "tg.json").write_text('{"host":"127.0.0.1","port":1443}', encoding="utf-8")
+                ok_s, _ = tg.start_tg_proxy(str(fake_exe))
+                self.assertTrue(ok_s)
+                c_flags = de_mock.call_args.kwargs.get("creation_flags", 0)
+                self.assertEqual(c_flags & tg.DETACHED_PROCESS, 0)
+                self.assertNotEqual(c_flags & tg.CREATE_NEW_PROCESS_GROUP, 0)
+
+        # 2. Live Win32 check: _launch_unelevated strips DETACHED_PROCESS so CreateProcessWithTokenW never fails with 87
+        ok_live, err_live = tg._launch_unelevated(
+            r"C:\Windows\System32\where.exe",
+            cmd_line="where.exe notepad",
+            creation_flags=tg.DETACHED_PROCESS | tg.CREATE_NEW_PROCESS_GROUP,
+        )
+        if not ok_live:
+            self.assertNotIn("error=87", err_live)
+
+        # 3. _copy_tree_skip_identical skips identical files and updates changed files
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            src_d = tmp_p / "src"
+            dst_d = tmp_p / "dst"
+            src_d.mkdir()
+            dst_d.mkdir()
+            (src_d / "same.sys").write_bytes(b"SAME_BYTES")
+            (dst_d / "same.sys").write_bytes(b"SAME_BYTES")
+            (src_d / "diff.txt").write_text("NEW", encoding="utf-8")
+            (dst_d / "diff.txt").write_text("OLD", encoding="utf-8")
+            copied: list[str] = []
+            real_copy2 = shutil.copy2
+            def _track_copy(s, d, *a, **kw):
+                copied.append(Path(s).name)
+                return real_copy2(s, d, *a, **kw)
+            with mock.patch.object(bk.shutil, "copy2", side_effect=_track_copy):
+                bk._copy_tree_skip_identical(src_d, dst_d)
+            self.assertEqual(copied, ["diff.txt"])
+            self.assertEqual((dst_d / "diff.txt").read_text(encoding="utf-8"), "NEW")
 
 
 if __name__ == "__main__":

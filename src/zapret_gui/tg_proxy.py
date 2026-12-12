@@ -311,9 +311,18 @@ def _launch_unelevated(
 
     try:
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        TOKEN_ASSIGN_PRIMARY = 0x0001
         TOKEN_DUPLICATE = 0x0002
         TOKEN_QUERY = 0x0008
-        MAXIMUM_ALLOWED = 0x02000000
+        TOKEN_ADJUST_DEFAULT = 0x0080
+        TOKEN_ADJUST_SESSIONID = 0x0100
+        TOKEN_PRIMARY_ACCESS = (
+            TOKEN_ASSIGN_PRIMARY
+            | TOKEN_DUPLICATE
+            | TOKEN_QUERY
+            | TOKEN_ADJUST_DEFAULT
+            | TOKEN_ADJUST_SESSIONID
+        )
         SECURITY_IMPERSONATION = 2
         TOKEN_PRIMARY = 1
 
@@ -326,7 +335,7 @@ def _launch_unelevated(
 
         if not adv.DuplicateTokenEx(
             h_token,
-            MAXIMUM_ALLOWED,
+            TOKEN_PRIMARY_ACCESS,
             None,
             SECURITY_IMPERSONATION,
             TOKEN_PRIMARY,
@@ -337,12 +346,14 @@ def _launch_unelevated(
         si = _STARTUPINFOW()
         si.cb = ctypes.sizeof(_STARTUPINFOW)
         cmd_buf = ctypes.create_unicode_buffer(cmd_line) if cmd_line else None
+        # CreateProcessWithTokenW rejects DETACHED_PROCESS with ERROR_INVALID_PARAMETER (87)
+        safe_flags = int(creation_flags) & ~DETACHED_PROCESS
         ok = adv.CreateProcessWithTokenW(
             h_primary,
             0,
             exe_path,
             cmd_buf,
-            creation_flags,
+            safe_flags,
             None,
             cwd,
             ctypes.byref(si),
@@ -588,9 +599,12 @@ def start_tg_proxy(exe_path: str) -> tuple[bool, str]:
 
     resolved_exe = str(exe_file.resolve())
     exe_dir = str(exe_file.resolve().parent)
-    flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     if bk.is_admin():
-        ok_de, err_de = _launch_unelevated(resolved_exe, cwd=exe_dir, creation_flags=flags)
+        ok_de, err_de = _launch_unelevated(
+            resolved_exe,
+            cwd=exe_dir,
+            creation_flags=CREATE_NEW_PROCESS_GROUP,
+        )
         if not ok_de:
             return False, f"Не удалось запустить TG WS Proxy без прав администратора: {err_de}"
     else:
@@ -598,7 +612,7 @@ def start_tg_proxy(exe_path: str) -> tuple[bool, str]:
             subprocess.Popen(
                 [resolved_exe],
                 cwd=exe_dir,
-                creationflags=flags,
+                creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
                 close_fds=True,
             )
         except Exception as exc:
