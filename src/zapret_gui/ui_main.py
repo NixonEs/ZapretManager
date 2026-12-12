@@ -2235,6 +2235,9 @@ class MainWindow(QMainWindow):
         else:
             self.lbl_tg_exe.setText("Не найден — нажмите «Выбрать exe...»")
 
+    def _refresh_tg_log(self) -> None:
+        self._run_async(tg.read_tg_log_tail, self.tg_log_box.setPlainText, 80)
+
     def _refresh_tg_tab(self) -> None:
         def _collect(tg_exe: str) -> dict[str, Any]:
             autostart_reg, _ = tg.get_tg_autostart()

@@ -390,7 +390,7 @@ class TestBackend(unittest.TestCase):
                 self.assertEqual(Path(cfg_mod.detect_tg_proxy_exe()).resolve(), bundled_exe.resolve())
 
     def test_v120_benchmark_helpers_and_sanitized_report(self) -> None:
-        self.assertEqual(APP_VERSION, "2.2.0")
+        self.assertEqual(APP_VERSION, "2.2.1")
 
         quick = bk.select_benchmark_strategies(ZDIR, full=False)
         full = bk.select_benchmark_strategies(ZDIR, full=True)
@@ -1523,6 +1523,37 @@ class TestBackend(unittest.TestCase):
             pix = QPixmap(w.size())
             w.render(pix)
             self.assertFalse(pix.isNull())
+
+    def test_v221_mainwindow_headless_startup(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from zapret_gui import ui_main as ui_mod
+
+        app = QApplication.instance() or QApplication([])
+        _ = app
+        fake_cfg = cfg_mod.AppConfig(
+            zapret_dir=ZDIR,
+            auto_check_updates=False,
+            live_metrics_enabled=False,
+            minimize_to_tray=False,
+        )
+        with mock.patch.object(ui_mod, "load_config", return_value=fake_cfg), mock.patch.object(
+            ui_mod, "save_config", return_value=None
+        ), mock.patch.object(ui_mod.MainWindow, "refresh_all", return_value=None):
+            win = ui_mod.MainWindow()
+            try:
+                self.assertTrue(callable(win._refresh_tg_log))
+                for idx in range(6):
+                    win._switch_page(idx)
+                win._timer.stop()
+                win._pulse_timer.stop()
+                if getattr(win, "tray", None) is not None:
+                    win.tray.hide()
+            finally:
+                win._force_quit = True
+                win.close()
+                win.deleteLater()
+                app.processEvents()
 
 
 if __name__ == "__main__":
