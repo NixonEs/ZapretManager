@@ -12,7 +12,7 @@ from typing import Any, Optional
 import psutil
 
 from . import backend as bk
-from .config import PROJECT_DIR
+from .config import PROJECT_DIR, atomic_write_text
 
 STRATEGY_HISTORY_PATH = PROJECT_DIR / "strategy_history.json"
 
@@ -174,28 +174,43 @@ class TgTrafficTracker:
 
     def __init__(self) -> None:
         self._prev: Optional[tuple[float, int, int]] = None
+        self._last_rate: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
     def update(self, up_bytes: Optional[int], down_bytes: Optional[int], now: Optional[float] = None) -> tuple[float, float, float]:
         ts = time.monotonic() if now is None else float(now)
         if up_bytes is None or down_bytes is None:
             self._prev = None
-            return 0.0, 0.0, 0.0
+            self._last_rate = (0.0, 0.0, 0.0)
+            return self._last_rate
 
         cur_up = max(0, int(up_bytes))
         cur_down = max(0, int(down_bytes))
         if self._prev is None:
             self._prev = (ts, cur_up, cur_down)
-            return 0.0, 0.0, 0.0
+            self._last_rate = (0.0, 0.0, 0.0)
+            return self._last_rate
 
         prev_ts, prev_up, prev_down = self._prev
         dt = ts - prev_ts
+        if cur_up < prev_up or cur_down < prev_down:
+            self._prev = (ts, cur_up, cur_down)
+            self._last_rate = (0.0, 0.0, 0.0)
+            return self._last_rate
+
+        if cur_up == prev_up and cur_down == prev_down:
+            if dt > 35.0:
+                self._prev = (ts, cur_up, cur_down)
+                self._last_rate = (0.0, 0.0, 0.0)
+            return self._last_rate
+
         self._prev = (ts, cur_up, cur_down)
-        if dt <= 0.05 or cur_up < prev_up or cur_down < prev_down:
-            return 0.0, 0.0, 0.0
+        if dt <= 0.05:
+            return self._last_rate
 
         up_bps = (cur_up - prev_up) / dt
         down_bps = (cur_down - prev_down) / dt
-        return up_bps, down_bps, up_bps + down_bps
+        self._last_rate = (up_bps, down_bps, up_bps + down_bps)
+        return self._last_rate
 
 
 def probe_service_pulse() -> dict[str, ServicePulseSample]:
@@ -255,6 +270,15 @@ def load_strategy_history(path: Path = STRATEGY_HISTORY_PATH) -> list[dict[str, 
         return []
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        if val is None or isinstance(val, bool):
+            return default
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
 def record_strategy_benchmark(
     results: list[Any],
     path: Path = STRATEGY_HISTORY_PATH,
@@ -272,17 +296,16 @@ def record_strategy_benchmark(
             {
                 "ts": ts,
                 "bat_name": str(getattr(r, "bat_name", "")),
-                "ok_count": int(getattr(r, "ok_count", 0)),
-                "total_count": max(1, int(getattr(r, "total_count", 1))),
-                "avg_ms": int(getattr(r, "avg_ms", 0)),
+                "ok_count": _safe_int(getattr(r, "ok_count", 0), 0),
+                "total_count": max(1, _safe_int(getattr(r, "total_count", 1), 1)),
+                "avg_ms": _safe_int(getattr(r, "avg_ms", 0), 0),
                 "details": str(getattr(r, "details", "")),
             }
         )
 
     combined = (new_items + existing)[: max(1, int(max_entries))]
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(combined, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_text(path, json.dumps(combined, ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError:
         pass
     return combined
@@ -291,13 +314,15 @@ def record_strategy_benchmark(
 def summarize_strategy_history(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     grouped: dict[str, dict[str, Any]] = {}
     for item in entries:
+        if not isinstance(item, dict):
+            continue
         bat = str(item.get("bat_name") or "").strip()
         if not bat:
             continue
-        ok_cnt = max(0, int(item.get("ok_count", 0)))
-        tot_cnt = max(1, int(item.get("total_count", 1)))
-        avg_ms = max(0, int(item.get("avg_ms", 0)))
-        ts = int(item.get("ts", 0))
+        ok_cnt = max(0, _safe_int(item.get("ok_count", 0), 0))
+        tot_cnt = max(1, _safe_int(item.get("total_count", 1), 1))
+        avg_ms = max(0, _safe_int(item.get("avg_ms", 0), 0))
+        ts = max(0, _safe_int(item.get("ts", 0), 0))
         pct = min(100.0, (ok_cnt * 100.0) / tot_cnt)
 
         g = grouped.setdefault(

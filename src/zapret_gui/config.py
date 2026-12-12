@@ -201,7 +201,7 @@ def detect_tg_proxy_exe() -> str:
 @dataclass
 class AppConfig:
     zapret_dir: str = DEFAULT_ZAPRET_DIR
-    minimize_to_tray: bool = True
+    minimize_to_tray: bool = False
     start_minimized: bool = False
     auto_check_updates: bool = True
     tg_proxy_exe: str = ""
@@ -230,6 +230,22 @@ def _optional_int(val: Any) -> Optional[int]:
         return None
 
 
+def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+    """Write text to path atomically via a sibling temporary file and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.stem}_", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding=encoding) as fp:
+            fp.write(text)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def load_config(path: Path = CONFIG_PATH) -> AppConfig:
     if not path.exists():
         cfg = AppConfig(
@@ -243,11 +259,13 @@ def load_config(path: Path = CONFIG_PATH) -> AppConfig:
         return cfg
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        zdir = str(raw.get("zapret_dir", ""))
-        tg_exe = str(raw.get("tg_proxy_exe", ""))
+        if not isinstance(raw, dict):
+            raise ValueError("app_config.json root must be a JSON object")
+        zdir = str(raw.get("zapret_dir") or "")
+        tg_exe = str(raw.get("tg_proxy_exe") or "")
         cfg = AppConfig(
             zapret_dir=zdir,
-            minimize_to_tray=bool(raw.get("minimize_to_tray", True)),
+            minimize_to_tray=bool(raw.get("minimize_to_tray", False)),
             start_minimized=bool(raw.get("start_minimized", False)),
             auto_check_updates=bool(raw.get("auto_check_updates", True)),
             tg_proxy_exe=tg_exe,
@@ -283,8 +301,8 @@ def load_config(path: Path = CONFIG_PATH) -> AppConfig:
 
 
 def save_config(cfg: AppConfig, path: Path = CONFIG_PATH) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
+    atomic_write_text(
+        path,
         json.dumps(asdict(cfg), ensure_ascii=False, indent=2),
         encoding="utf-8",
     )

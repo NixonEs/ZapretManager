@@ -7,7 +7,6 @@ import ipaddress
 import json
 import os
 import re
-import shutil
 import socket
 import subprocess
 import time
@@ -19,7 +18,7 @@ from typing import Any, Optional
 import psutil
 
 from . import backend as bk
-from .config import get_bundled_tg_proxy_exe
+from .config import _clamp_int, atomic_write_text, get_bundled_tg_proxy_exe
 
 TG_GITHUB_API_LATEST = "https://api.github.com/repos/Flowseal/tg-ws-proxy/releases/latest"
 TG_GITHUB_RELEASE_URL = "https://github.com/Flowseal/tg-ws-proxy/releases/tag/"
@@ -56,6 +55,7 @@ class TgReleaseInfo:
     update_available: bool
     release_url: str
     exe_url: str
+    sha256: str = ""
     error: str = ""
 
 
@@ -99,6 +99,10 @@ def load_tg_config(config_path: Path = TG_CONFIG_FILE) -> dict[str, Any]:
         merged = copy.deepcopy(raw)
         for k, v in defaults.items():
             merged.setdefault(k, v)
+        merged["host"] = str(merged.get("host") or "127.0.0.1").strip() or "127.0.0.1"
+        merged["port"] = _clamp_int(merged.get("port"), 1443, 1, 65535)
+        merged["buf_kb"] = _clamp_int(merged.get("buf_kb"), 256, 4, 65536)
+        merged["pool_size"] = _clamp_int(merged.get("pool_size"), 4, 0, 1024)
         return merged
     except Exception:
         return defaults
@@ -188,8 +192,8 @@ def save_tg_config(cfg: dict[str, Any], config_path: Path = TG_CONFIG_FILE) -> t
     existing["pool_size"] = pool_size
 
     try:
-        config_path.parent.mkdir(parents=True, exist_ok=True)
-        config_path.write_text(
+        atomic_write_text(
+            config_path,
             json.dumps(existing, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
@@ -199,11 +203,11 @@ def save_tg_config(cfg: dict[str, Any], config_path: Path = TG_CONFIG_FILE) -> t
 
 
 def build_tg_proxy_url(cfg: dict[str, Any]) -> str:
-    host = str(cfg.get("host", "127.0.0.1")).strip() or "127.0.0.1"
+    host = str(cfg.get("host") or "127.0.0.1").strip() or "127.0.0.1"
     if host in ("0.0.0.0", "::", "::0"):
         host = "127.0.0.1"
-    port = int(cfg.get("port", 1443))
-    secret = str(cfg.get("secret", "")).strip()
+    port = _clamp_int(cfg.get("port"), 1443, 1, 65535)
+    secret = str(cfg.get("secret") or "").strip()
     return f"tg://proxy?server={host}&port={port}&secret=dd{secret}"
 
 
@@ -377,10 +381,10 @@ def open_in_telegram(cfg: dict[str, Any]) -> tuple[bool, str]:
     url = build_tg_proxy_url(cfg)
     if any(ch in url for ch in ('"', "\r", "\n", "\x00")):
         return False, "Некорректные символы в ссылке подключения."
-    host = str(cfg.get("host", "127.0.0.1")).strip() or "127.0.0.1"
+    host = str(cfg.get("host") or "127.0.0.1").strip() or "127.0.0.1"
     if host in ("0.0.0.0", "::", "::0"):
         host = "127.0.0.1"
-    port = int(cfg.get("port", 1443))
+    port = _clamp_int(cfg.get("port"), 1443, 1, 65535)
     try:
         if bk.is_admin():
             explorer_exe = bk._system_exe("explorer.exe")
@@ -555,8 +559,8 @@ def get_tg_status(exe_path: str) -> TgProxyStatus:
             is_bundled = False
 
     cfg = load_tg_config()
-    host = str(cfg.get("host", "127.0.0.1"))
-    port = int(cfg.get("port", 1443))
+    host = str(cfg.get("host") or "127.0.0.1").strip() or "127.0.0.1"
+    port = _clamp_int(cfg.get("port"), 1443, 1, 65535)
     port_open = check_port_listening(host, port) if pids else False
     autostart, _ = get_tg_autostart()
     stats = parse_latest_stats()
@@ -589,6 +593,12 @@ def start_tg_proxy(exe_path: str) -> tuple[bool, str]:
     if not TG_CONFIG_FILE.is_file():
         save_tg_config(default_tg_config(), TG_CONFIG_FILE)
 
+    cfg = load_tg_config()
+    host = str(cfg.get("host") or "127.0.0.1").strip() or "127.0.0.1"
+    port = _clamp_int(cfg.get("port"), 1443, 1, 65535)
+    if check_port_listening(host, port):
+        return False, f"Порт {host}:{port} уже занят другим процессом. Укажите другой порт в настройках TG WS Proxy."
+
     # Clear stale lock files if no process is running
     if TG_APPDATA_DIR.is_dir():
         for lf in TG_APPDATA_DIR.glob("*.lock"):
@@ -618,9 +628,6 @@ def start_tg_proxy(exe_path: str) -> tuple[bool, str]:
         except Exception as exc:
             return False, f"Не удалось запустить TG WS Proxy: {exc}"
 
-    cfg = load_tg_config()
-    host = str(cfg.get("host", "127.0.0.1"))
-    port = int(cfg.get("port", 1443))
     for _ in range(18):
         time.sleep(0.2)
         pids = get_tg_pids()
@@ -648,13 +655,15 @@ def stop_tg_proxy() -> tuple[bool, str]:
             pass
 
     _, alive = psutil.wait_procs(procs, timeout=3.0)
+    killed_procs: list[psutil.Process] = []
     for p in alive:
         try:
             p.kill()
+            killed_procs.append(p)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
-
-    time.sleep(0.2)
+    if killed_procs:
+        psutil.wait_procs(killed_procs, timeout=2.0)
     if TG_APPDATA_DIR.is_dir():
         for lf in TG_APPDATA_DIR.glob("*.lock"):
             try:
@@ -701,11 +710,18 @@ def get_latest_tg_release(exe_path: str) -> TgReleaseInfo:
     cand_rel_url = str(data.get("html_url") or "")
     rel_url = cand_rel_url if bk.is_trusted_release_url(cand_rel_url) else default_rel_url
     exe_url = ""
+    exe_sha256 = ""
     for asset in data.get("assets", []):
         name = str(asset.get("name") or "")
         cand_dl = str(asset.get("browser_download_url") or "")
-        if name.lower() == "tgwsproxy_windows.exe" and bk.is_trusted_download_url(cand_dl):
+        if name.lower() == "tgwsproxy_windows.exe" and bk.is_trusted_download_url(
+            cand_dl, repo_prefix="Flowseal/tg-ws-proxy"
+        ):
             exe_url = cand_dl
+            dig = str(asset.get("digest") or "").strip()
+            m_dig = re.fullmatch(r"sha256:([0-9a-fA-F]{64})", dig, re.IGNORECASE)
+            if m_dig:
+                exe_sha256 = m_dig.group(1).lower()
             break
 
     if not remote_ver or not exe_url:
@@ -724,18 +740,23 @@ def get_latest_tg_release(exe_path: str) -> TgReleaseInfo:
         update_available=bk.is_newer_version(remote_ver, local_ver),
         release_url=rel_url,
         exe_url=exe_url,
+        sha256=exe_sha256,
     )
 
 
 def download_and_update_tg_proxy(exe_path: str, rel: TgReleaseInfo) -> tuple[bool, str]:
     if not exe_path:
         return False, "Не указан путь к TgWsProxy_windows.exe."
+    target = Path(exe_path)
+    if target.name.lower() not in ("tgwsproxy_windows.exe", "tgwsproxy.exe"):
+        return False, "Обновление разрешено только для файла TgWsProxy_windows.exe."
+    if bk._is_reparse_point(target) or (target.parent.exists() and bk._is_reparse_point(target.parent)):
+        return False, "Небезопасный целевой путь (reparse point) для TgWsProxy_windows.exe."
     if not rel.exe_url:
         return False, "Отсутствует ссылка на скачивание TgWsProxy_windows.exe."
-    if not bk.is_trusted_download_url(rel.exe_url):
-        return False, "Отклонена ссылка на TgWsProxy_windows.exe с недоверенного домена."
+    if not bk.is_trusted_download_url(rel.exe_url, repo_prefix="Flowseal/tg-ws-proxy"):
+        return False, "Отклонена ссылка на TgWsProxy_windows.exe с недоверенного домена или чужого репозитория."
 
-    target = Path(exe_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
         payload = bk._http_get_bytes(rel.exe_url, timeout=90, require_trusted_host=True)
@@ -744,6 +765,8 @@ def download_and_update_tg_proxy(exe_path: str, rel: TgReleaseInfo) -> tuple[boo
 
     if len(payload) < 1024 * 1024 or not payload.startswith(b"MZ"):
         return False, "Скачанный файл не похож на корректный TgWsProxy_windows.exe."
+    if rel.sha256 and not bk.verify_sha256_bytes(payload, rel.sha256):
+        return False, "Контрольная сумма SHA-256 файла TgWsProxy_windows.exe не совпала! Обновление отменено."
 
     was_running = bool(get_tg_pids())
     if was_running:

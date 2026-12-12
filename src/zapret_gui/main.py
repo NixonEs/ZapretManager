@@ -34,8 +34,8 @@ def main() -> int:
     bridge.wake_requested.connect(win._restore_from_tray)
     guard.start_listener(bridge.wake_requested.emit)
 
-    win.show()
     if not win.cfg.start_minimized:
+        win.show()
         QTimer.singleShot(150, win._restore_from_tray)
     try:
         return app.exec()

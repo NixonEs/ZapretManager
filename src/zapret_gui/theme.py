@@ -868,15 +868,6 @@ def create_nav_icon(name: str, color: str = "#8B97A8", size: int = 18, badge: bo
         p.setBrush(QColor(color))
         p.setPen(Qt.PenStyle.NoPen)
         p.drawEllipse(QPointF(12, 16.8), 1.0, 1.0)
-    elif name == "power":
-        p.drawLine(QPointF(12, 3.5), QPointF(12, 11.5))
-        p.drawArc(QRectF(5, 5.5, 14, 14), 130 * 16, 280 * 16)
-    elif name == "play":
-        tri = QPolygonF([QPointF(7.5, 5), QPointF(18.5, 12), QPointF(7.5, 19)])
-        p.drawPolygon(tri)
-    elif name == "pause":
-        p.drawLine(QPointF(9, 5.5), QPointF(9, 18.5))
-        p.drawLine(QPointF(15, 5.5), QPointF(15, 18.5))
     elif name == "refresh":
         p.drawArc(QRectF(4.5, 4.5, 15, 15), 40 * 16, 290 * 16)
         p.drawPolyline(QPolygonF([QPointF(15.5, 4.8), QPointF(19.2, 5.2), QPointF(18.5, 9.0)]))
@@ -892,10 +883,6 @@ def create_nav_icon(name: str, color: str = "#8B97A8", size: int = 18, badge: bo
             ]
         )
         p.drawPolygon(bolt)
-    elif name == "terminal":
-        p.drawRoundedRect(QRectF(3.5, 4.5, 17, 15), 2.5, 2.5)
-        p.drawPolyline(QPolygonF([QPointF(7.2, 9.5), QPointF(10.5, 12.2), QPointF(7.2, 15.0)]))
-        p.drawLine(QPointF(12.2, 15.0), QPointF(16.5, 15.0))
     elif name == "arrow_right":
         p.drawLine(QPointF(5, 12), QPointF(19, 12))
         p.drawPolyline(QPolygonF([QPointF(13.5, 6.5), QPointF(19, 12), QPointF(13.5, 17.5)]))

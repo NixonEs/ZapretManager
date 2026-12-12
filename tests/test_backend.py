@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import atexit
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -17,20 +19,48 @@ if str(SRC) not in sys.path:
 from zapret_gui import APP_VERSION
 from zapret_gui import backend as bk
 from zapret_gui import config as cfg_mod
+from zapret_gui import metrics as mt
 from zapret_gui import tg_proxy as tg
 
 
-def _resolve_test_zdir() -> str:
+def _create_synthetic_zapret(base: Path) -> Path:
+    zdir = base / "zapret-synthetic"
+    (zdir / "bin").mkdir(parents=True, exist_ok=True)
+    (zdir / "lists").mkdir(parents=True, exist_ok=True)
+    (zdir / "utils").mkdir(parents=True, exist_ok=True)
+    (zdir / "lua").mkdir(parents=True, exist_ok=True)
+    (zdir / "service.bat").write_text('set "LOCAL_VERSION=2.0.0"\n', encoding="utf-8")
+    (zdir / "general.bat").write_text(
+        'start "zapret: general" /min "%BIN%winws2.exe" --wf-tcp=443 --hostlist="%LISTS%list-general.txt" --new\n',
+        encoding="utf-8",
+    )
+    (zdir / "bin" / "winws2.exe").write_bytes(b"MZ")
+    (zdir / "lists" / "list-general.txt").write_text("youtube.com\n", encoding="utf-8")
+    (zdir / "lists" / "list-exclude.txt").write_text("gosuslugi.ru\n", encoding="utf-8")
+    (zdir / "lists" / "list-exclude-user.txt").write_text("rutube.ru\n", encoding="utf-8")
+    (zdir / "lists" / "ipset-all.txt").write_text("203.0.113.113/32\n", encoding="utf-8")
+    (zdir / "lists" / "ipset-all.txt.backup").write_text("1.2.3.4/24\n", encoding="utf-8")
+    (zdir / "utils" / "game_filter.enabled").write_text("all\n", encoding="utf-8")
+    (zdir / "utils" / "youtube_ws.enabled").write_text("ws-disorder\n", encoding="utf-8")
+    return zdir
+
+
+def _resolve_test_zdir() -> tuple[str, bool]:
     env_dir = os.environ.get("ZAPRET_TEST_DIR", "").strip()
     if env_dir and bk.validate_zapret_dir(env_dir):
-        return env_dir
+        return env_dir, True
     vendor_dir = ROOT / "vendor" / "zapret-2.0.0"
     if bk.validate_zapret_dir(str(vendor_dir)):
-        return str(vendor_dir)
-    return cfg_mod.detect_zapret_dir()
+        return str(vendor_dir), True
+    detected = cfg_mod.detect_zapret_dir()
+    if bk.validate_zapret_dir(detected):
+        return detected, True
+    tmp_dir = tempfile.TemporaryDirectory(prefix="zapret_synth_test_")
+    atexit.register(tmp_dir.cleanup)
+    return str(_create_synthetic_zapret(Path(tmp_dir.name))), False
 
 
-ZDIR = _resolve_test_zdir()
+ZDIR, HAS_REAL_VENDOR = _resolve_test_zdir()
 
 
 class TestBackend(unittest.TestCase):
@@ -38,10 +68,12 @@ class TestBackend(unittest.TestCase):
         self.assertTrue(bk.validate_zapret_dir(ZDIR))
         self.assertFalse(bk.validate_zapret_dir(""))
         self.assertFalse(bk.validate_zapret_dir("   "))
-        detected = cfg_mod.detect_zapret_dir()
-        self.assertTrue(bk.validate_zapret_dir(detected))
+        if HAS_REAL_VENDOR:
+            detected = cfg_mod.detect_zapret_dir()
+            self.assertTrue(bk.validate_zapret_dir(detected))
         self.assertEqual(bk.get_local_version(ZDIR), "2.0.0")
 
+    @unittest.skipUnless(HAS_REAL_VENDOR, "Real vendor zapret directory not present")
     def test_list_and_parse_all_strategies(self) -> None:
         strategies = bk.list_strategies(ZDIR)
         self.assertEqual(len(strategies), 24)
@@ -114,6 +146,7 @@ class TestBackend(unittest.TestCase):
             bk.set_check_updates(str(tdir), False)
             self.assertFalse(bk.get_check_updates(str(tdir)))
 
+    @unittest.skipUnless(HAS_REAL_VENDOR, "Real vendor zapret directory not present")
     def test_active_fakes_real_dir(self) -> None:
         fakes = bk.get_active_fakes(ZDIR)
         self.assertGreater(len(fakes.available_fakes), 10)
@@ -144,6 +177,7 @@ class TestBackend(unittest.TestCase):
         self.assertEqual(len(user_excl), len(set(user_excl)))
         self.assertEqual(sys_excl.intersection(user_excl), set())
 
+    @unittest.skipUnless(HAS_REAL_VENDOR, "Real vendor zapret directory not present")
     def test_bundled_zapret_priority_and_sanitized_template(self) -> None:
         vendor_dir = ROOT / "vendor" / "zapret-2.0.0"
         self.assertTrue(bk.validate_zapret_dir(str(vendor_dir)))
@@ -356,12 +390,15 @@ class TestBackend(unittest.TestCase):
                 self.assertEqual(Path(cfg_mod.detect_tg_proxy_exe()).resolve(), bundled_exe.resolve())
 
     def test_v120_benchmark_helpers_and_sanitized_report(self) -> None:
-        self.assertEqual(APP_VERSION, "2.1.2")
+        self.assertEqual(APP_VERSION, "2.2.0")
 
         quick = bk.select_benchmark_strategies(ZDIR, full=False)
         full = bk.select_benchmark_strategies(ZDIR, full=True)
-        self.assertEqual(len(quick), 10)
-        self.assertEqual(len(full), 24)
+        if HAS_REAL_VENDOR:
+            self.assertEqual(len(quick), 10)
+            self.assertEqual(len(full), 24)
+        else:
+            self.assertGreaterEqual(len(full), 1)
 
         ranked = bk.rank_strategy_results([
             bk.StrategyBenchResult("a.bat", 4, 5, 120, ""),
@@ -951,7 +988,7 @@ class TestBackend(unittest.TestCase):
             ), mock.patch.object(
                 tg, "_launch_unelevated", return_value=(True, "")
             ) as de_mock, mock.patch.object(tg.subprocess, "Popen") as popen_mock, mock.patch.object(
-                tg, "check_port_listening", return_value=True
+                tg, "check_port_listening", side_effect=[False, True]
             ), mock.patch.object(tg, "TG_CONFIG_FILE", Path(tmp) / "tg.json"), mock.patch.object(
                 tg, "TG_APPDATA_DIR", Path(tmp)
             ):
@@ -1069,8 +1106,9 @@ class TestBackend(unittest.TestCase):
 
         # #5 & #6: UI MainWindow closeEvent & AutoStrategyDialog QThread rejection hooks
         ui_src = (ROOT / "src" / "zapret_gui" / "ui_main.py").read_text(encoding="utf-8")
-        self.assertIn("def reject(self)", ui_src)
-        self.assertIn("def _stop_worker_safely(", ui_src)
+        dlg_src = (ROOT / "src" / "zapret_gui" / "ui_dialogs.py").read_text(encoding="utf-8")
+        self.assertIn("def reject(self)", dlg_src)
+        self.assertIn("def _stop_worker_safely(", dlg_src)
         self.assertIn("self._quit_app()", ui_src)
 
     def test_v212_hotfix_tg_unelevated_and_sync(self) -> None:
@@ -1083,7 +1121,7 @@ class TestBackend(unittest.TestCase):
             ), mock.patch.object(
                 tg, "_launch_unelevated", return_value=(True, "")
             ) as de_mock, mock.patch.object(
-                tg, "check_port_listening", return_value=True
+                tg, "check_port_listening", side_effect=[False, True]
             ), mock.patch.object(tg, "TG_CONFIG_FILE", Path(tmp) / "tg.json"), mock.patch.object(
                 tg, "TG_APPDATA_DIR", Path(tmp)
             ):
@@ -1123,6 +1161,368 @@ class TestBackend(unittest.TestCase):
                 bk._copy_tree_skip_identical(src_d, dst_d)
             self.assertEqual(copied, ["diff.txt"])
             self.assertEqual((dst_d / "diff.txt").read_text(encoding="utf-8"), "NEW")
+
+    def test_v220_remaining_audit_fixes(self) -> None:
+        import json
+        import urllib.error
+        import urllib.request
+
+        # 1. minimize_to_tray default False, non-dict JSON handling, and atomic save_config
+        self.assertFalse(cfg_mod.AppConfig().minimize_to_tray)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "app_config.json"
+            cfg_file.write_text('["not", "a", "dict"]', encoding="utf-8")
+            with mock.patch.object(cfg_mod, "detect_zapret_dir", return_value=ZDIR), mock.patch.object(
+                cfg_mod, "detect_tg_proxy_exe", return_value=""
+            ):
+                loaded_list = cfg_mod.load_config(cfg_file)
+            self.assertFalse(loaded_list.minimize_to_tray)
+
+            cfg_file.write_text('"just-a-string"', encoding="utf-8")
+            with mock.patch.object(cfg_mod, "detect_zapret_dir", return_value=ZDIR), mock.patch.object(
+                cfg_mod, "detect_tg_proxy_exe", return_value=""
+            ):
+                loaded_str = cfg_mod.load_config(cfg_file)
+            self.assertFalse(loaded_str.minimize_to_tray)
+
+            loaded_str.last_tab = 2
+            cfg_mod.save_config(loaded_str, cfg_file)
+            saved_data = json.loads(cfg_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved_data["last_tab"], 2)
+            self.assertFalse(saved_data["minimize_to_tray"])
+            self.assertEqual(list(Path(tmp).glob("*.tmp")), [])
+
+        # 2. repo_prefix URL pinning & _TrustedRedirectHandler rejection
+        self.assertTrue(
+            bk.is_trusted_download_url(
+                "https://github.com/NixonEs/ZapretManager/releases/download/v2.2.0/a.zip",
+                repo_prefix="NixonEs/ZapretManager",
+            )
+        )
+        self.assertFalse(
+            bk.is_trusted_download_url(
+                "https://github.com/OtherUser/OtherRepo/releases/download/v1.0/a.zip",
+                repo_prefix="NixonEs/ZapretManager",
+            )
+        )
+        self.assertFalse(
+            bk.is_trusted_download_url(
+                "https://api.github.com/repos/OtherUser/OtherRepo/releases/latest",
+                repo_prefix="NixonEs/ZapretManager",
+            )
+        )
+        self.assertTrue(
+            bk.is_trusted_download_url(
+                "https://objects.githubusercontent.com/github-production-release-asset/12345",
+                repo_prefix="NixonEs/ZapretManager",
+            )
+        )
+
+        handler = bk._TrustedRedirectHandler()
+        req = urllib.request.Request("https://github.com/NixonEs/ZapretManager/releases/download/v2.2.0/a.zip")
+        with self.assertRaises(urllib.error.URLError):
+            handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example/payload.zip")
+
+        # 3. get_latest_release_info remote_ver validation + sha256 extraction + mismatch rejection
+        with tempfile.TemporaryDirectory() as tmp:
+            t_zap = _create_synthetic_zapret(Path(tmp))
+            with mock.patch.object(bk, "_http_get_bytes", return_value=b"../evil"):
+                bad_rel = bk.get_latest_release_info(str(t_zap))
+            self.assertIn("корректный номер версии", bad_rel.error)
+
+            expected_digest = "a" * 64
+            api_payload = json.dumps(
+                {
+                    "tag_name": "2.0.5",
+                    "html_url": "https://github.com/Flowseal/zapret-discord-youtube/releases/tag/2.0.5",
+                    "body": "Release notes",
+                    "assets": [
+                        {
+                            "name": "zapret-discord-youtube-2.0.5.zip",
+                            "browser_download_url": "https://github.com/Flowseal/zapret-discord-youtube/releases/download/2.0.5/zapret-discord-youtube-2.0.5.zip",
+                            "digest": f"sha256:{expected_digest}",
+                        }
+                    ],
+                }
+            ).encode("utf-8")
+            with mock.patch.object(bk, "_http_get_bytes", side_effect=[b"2.0.5", api_payload]):
+                good_rel = bk.get_latest_release_info(str(t_zap))
+            self.assertEqual(good_rel.sha256, expected_digest)
+            self.assertTrue(good_rel.update_available)
+
+            with mock.patch.object(bk, "_http_get_bytes", return_value=b"PK\x03\x04" + b"\x00" * 2048):
+                ok_upd, msg_upd = bk.download_and_update_zapret(str(t_zap), good_rel)
+            self.assertFalse(ok_upd)
+            self.assertIn("SHA-256", msg_upd)
+
+        # 4. TG proxy sha256 extraction, mismatch rejection & target filename guard
+        tg_api_payload = json.dumps(
+            {
+                "tag_name": "v1.13.0",
+                "html_url": "https://github.com/Flowseal/tg-ws-proxy/releases/tag/v1.13.0",
+                "assets": [
+                    {
+                        "name": "TgWsProxy_windows.exe",
+                        "browser_download_url": "https://github.com/Flowseal/tg-ws-proxy/releases/download/v1.13.0/TgWsProxy_windows.exe",
+                        "digest": f"sha256:{'b' * 64}",
+                    }
+                ],
+            }
+        ).encode("utf-8")
+        with mock.patch.object(tg, "get_tg_local_version", return_value="1.12.0"), mock.patch.object(
+            bk, "_http_get_bytes", return_value=tg_api_payload
+        ):
+            tg_rel = tg.get_latest_tg_release("TgWsProxy_windows.exe")
+        self.assertEqual(tg_rel.sha256, "b" * 64)
+        self.assertTrue(tg_rel.update_available)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_name_target = Path(tmp) / "evil.exe"
+            ok_name, msg_name = tg.download_and_update_tg_proxy(str(bad_name_target), tg_rel)
+            self.assertFalse(ok_name)
+            self.assertIn("TgWsProxy_windows.exe", msg_name)
+
+            good_name_target = Path(tmp) / "TgWsProxy_windows.exe"
+            fake_pe = b"MZ" + b"\x00" * (1024 * 1024 + 64)
+            with mock.patch.object(bk, "_http_get_bytes", return_value=fake_pe):
+                ok_sha, msg_sha = tg.download_and_update_tg_proxy(str(good_name_target), tg_rel)
+            self.assertFalse(ok_sha)
+            self.assertIn("SHA-256", msg_sha)
+
+        # 5. validate_hosts_lines rejects private IPs & apply_hosts_missing_lines non-clobbering/missing file
+        valid_p, rej_p = bk.validate_hosts_lines(
+            "192.168.1.1 example.com\n"
+            "10.0.0.1 example.com\n"
+            "172.16.0.1 example.com\n"
+            "162.159.138.232 discord.media\n"
+        )
+        self.assertEqual(valid_p, ["162.159.138.232 discord.media"])
+        self.assertEqual(len(rej_p), 3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = Path(tmp)
+            etc_dir = sys_root / "System32" / "drivers" / "etc"
+            hosts_file = etc_dir / "hosts"
+            backup_file = etc_dir / "hosts.zapret-backup"
+            with mock.patch.dict(os.environ, {"SystemRoot": str(sys_root)}), mock.patch.object(
+                bk, "is_admin", return_value=True
+            ):
+                # Missing hosts file -> creates parent & writes cleanly without crashing
+                ok_h1, _ = bk.apply_hosts_missing_lines("162.159.138.232 discord.media\n")
+                self.assertTrue(ok_h1)
+                self.assertTrue(hosts_file.is_file())
+                self.assertFalse(backup_file.exists())
+
+                # First update with existing hosts -> creates backup once
+                ok_h2, _ = bk.apply_hosts_missing_lines("162.159.138.233 gateway.discord.gg\n")
+                self.assertTrue(ok_h2)
+                self.assertTrue(backup_file.is_file())
+                original_backup_text = backup_file.read_text(encoding="utf-8")
+
+                # Second update -> does NOT overwrite existing backup
+                ok_h3, _ = bk.apply_hosts_missing_lines("162.159.138.234 cdn.discordapp.com\n")
+                self.assertTrue(ok_h3)
+                self.assertEqual(backup_file.read_text(encoding="utf-8"), original_backup_text)
+
+        # 6. Corrupt JSON & bad field types resilience in metrics.py and tg_proxy.py
+        with tempfile.TemporaryDirectory() as tmp:
+            hist_path = Path(tmp) / "history.json"
+            hist_path.write_text('{"not": "a list"}', encoding="utf-8")
+            self.assertEqual(mt.load_strategy_history(hist_path), [])
+            mt.record_strategy_benchmark(
+                [bk.StrategyBenchResult("general.bat", 4, 5, 120, "")],
+                path=hist_path,
+            )
+            recorded = mt.load_strategy_history(hist_path)
+            self.assertEqual(len(recorded), 1)
+            self.assertEqual(recorded[0]["avg_ms"], 120)
+
+            summary = mt.summarize_strategy_history(
+                [{"bat_name": "general.bat", "ok_count": "bad", "total_count": "oops", "avg_ms": "NaN"}]
+            )
+            self.assertEqual(len(summary), 1)
+            self.assertEqual(summary[0]["avg_ok_pct"], 0)
+            self.assertEqual(summary[0]["avg_ms"], 0)
+
+            tg_cfg_file = Path(tmp) / "tg_cfg.json"
+            tg_cfg_file.write_text('{"port": "abc", "buf_kb": "bad", "dc_ip": "not-list"}', encoding="utf-8")
+            tcfg = tg.load_tg_config(tg_cfg_file)
+            self.assertEqual(tcfg["port"], 1443)
+            self.assertEqual(tcfg["buf_kb"], 256)
+            url = tg.build_tg_proxy_url({"host": "127.0.0.1", "port": "bad", "secret": "ab" * 16})
+            self.assertIn("port=1443", url)
+            with mock.patch.object(tg, "get_tg_pids", return_value=[]), mock.patch.object(
+                tg, "load_tg_config", return_value=tcfg
+            ):
+                st_tg = tg.get_tg_status("")
+            self.assertEqual(st_tg.port, 1443)
+
+        # 7. check_service_acl_risky strict allowlist (catches user ACE & CREATOR OWNER, allows clean SYSTEM/Admins)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_z = _create_synthetic_zapret(Path(tmp))
+            bin_resolved = str((fake_z / "bin").resolve())
+            clean_out = (
+                f"{bin_resolved} NT AUTHORITY\\SYSTEM:(OI)(CI)(F)\n"
+                "                          BUILTIN\\Administrators:(OI)(CI)(F)\n"
+                "                          NT SERVICE\\TrustedInstaller:(OI)(CI)(F)\n"
+                "                          BUILTIN\\Users:(OI)(CI)(RX)\n"
+            )
+            with mock.patch.object(bk, "_run_cmd", return_value=(0, clean_out, "")):
+                risky_c, _ = bk.check_service_acl_risky(str(fake_z))
+            self.assertFalse(risky_c)
+
+            user_ace_out = clean_out + "                          DESKTOP\\Alice:(OI)(CI)(F)\n"
+            with mock.patch.object(bk, "_run_cmd", return_value=(0, user_ace_out, "")):
+                risky_u, msg_u = bk.check_service_acl_risky(str(fake_z))
+            self.assertTrue(risky_u)
+            self.assertIn("DESKTOP\\Alice", msg_u)
+
+            creator_out = clean_out + "                          CREATOR OWNER:(OI)(CI)(IO)(F)\n"
+            with mock.patch.object(bk, "_run_cmd", return_value=(0, creator_out, "")):
+                risky_co, _ = bk.check_service_acl_risky(str(fake_z))
+            self.assertTrue(risky_co)
+
+        # 8. start_tg_proxy port conflict & stop_tg_proxy psutil.wait_procs
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_exe = Path(tmp) / "TgWsProxy_windows.exe"
+            fake_exe.write_bytes(b"MZ")
+            with mock.patch.object(tg, "get_tg_pids", return_value=[]), mock.patch.object(
+                tg, "load_tg_config", return_value={"host": "127.0.0.1", "port": 1443}
+            ), mock.patch.object(
+                tg, "check_port_listening", return_value=True
+            ), mock.patch.object(
+                tg.subprocess, "Popen"
+            ) as popen_mock:
+                ok_port, msg_port = tg.start_tg_proxy(str(fake_exe))
+            self.assertFalse(ok_port)
+            self.assertIn("занят", msg_port)
+            popen_mock.assert_not_called()
+
+        fake_proc = mock.MagicMock()
+        with mock.patch.object(tg, "get_tg_pids", side_effect=[[(1234, "tg.exe")], []]), mock.patch.object(
+            tg.psutil, "Process", return_value=fake_proc
+        ), mock.patch.object(tg.psutil, "wait_procs", side_effect=[([], [fake_proc]), ([fake_proc], [])]) as wp_mock:
+            ok_stop, _ = tg.stop_tg_proxy()
+        self.assertTrue(ok_stop)
+        fake_proc.kill.assert_called_once()
+        self.assertEqual(wp_mock.call_count, 2)
+
+        # 9. apply_zapret_archive preserves loaded IPSet mode when new archive ships none (203.0.113.113/32)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            t_zap = _create_synthetic_zapret(tmp_p)
+            (t_zap / "lists" / "ipset-all.txt").write_text("1.2.3.4/24\n5.6.7.8/24\n", encoding="utf-8")
+            (t_zap / "lists" / "ipset-all.txt.backup").write_text("1.2.3.4/24\n5.6.7.8/24\n", encoding="utf-8")
+            upd_zip = tmp_p / "upd_ipset.zip"
+            with zipfile.ZipFile(upd_zip, "w") as zf:
+                zf.writestr("service.bat", 'set "LOCAL_VERSION=2.0.1"\n')
+                zf.writestr("general.bat", '"%BIN%winws2.exe" --new\n')
+                zf.writestr("bin/winws2.exe", b"MZ_NEW")
+                zf.writestr("lists/list-general.txt", "youtube.com\n")
+                zf.writestr("lists/ipset-all.txt", "203.0.113.113/32\n")
+                zf.writestr("lists/ipset-all.txt.backup", "9.9.9.9/24\n")
+            ok_ip, msg_ip = bk.apply_zapret_archive(str(t_zap), upd_zip, manage_service=False)
+            self.assertTrue(ok_ip, msg_ip)
+            self.assertEqual(bk.get_ipset_info(str(t_zap))[0], "loaded")
+            self.assertEqual((t_zap / "lists" / "ipset-all.txt").read_text(encoding="utf-8"), "9.9.9.9/24\n")
+
+            upd_zip_nobak = tmp_p / "upd_ipset_nobak.zip"
+            with zipfile.ZipFile(upd_zip_nobak, "w") as zf:
+                zf.writestr("service.bat", 'set "LOCAL_VERSION=2.0.2"\n')
+                zf.writestr("general.bat", '"%BIN%winws2.exe" --new\n')
+                zf.writestr("bin/winws2.exe", b"MZ_NEW2")
+                zf.writestr("lists/list-general.txt", "youtube.com\n")
+                zf.writestr("lists/ipset-all.txt", "203.0.113.113/32\n")
+            ok_ip2, msg_ip2 = bk.apply_zapret_archive(str(t_zap), upd_zip_nobak, manage_service=False)
+            self.assertTrue(ok_ip2, msg_ip2)
+            self.assertEqual(bk.get_ipset_info(str(t_zap))[0], "loaded")
+            self.assertEqual((t_zap / "lists" / "ipset-all.txt").read_text(encoding="utf-8"), "9.9.9.9/24\n")
+
+        # 10. scan_browser_domains closes SQLite connection and unlinks temp file on DatabaseError
+        with tempfile.TemporaryDirectory() as tmp:
+            local_app = Path(tmp) / "LocalApp"
+            chrome_dir = local_app / "Google" / "Chrome" / "User Data" / "Default"
+            chrome_dir.mkdir(parents=True)
+            hist_db = chrome_dir / "History"
+            hist_db.write_bytes(b"corrupt")
+            fake_conn = mock.MagicMock()
+            fake_conn.execute.side_effect = sqlite3.DatabaseError("locked/corrupt")
+            temp_paths: list[str] = []
+            orig_ntf = bk.tempfile.NamedTemporaryFile
+
+            def _track_ntf(*args, **kwargs):
+                f = orig_ntf(*args, **kwargs)
+                temp_paths.append(f.name)
+                return f
+
+            with mock.patch.dict(
+                os.environ, {"LOCALAPPDATA": str(local_app), "APPDATA": str(Path(tmp) / "Roaming")}
+            ), mock.patch.object(bk.sqlite3, "connect", return_value=fake_conn), mock.patch.object(
+                bk.tempfile, "NamedTemporaryFile", side_effect=_track_ntf
+            ):
+                ru_b, other_b, seen_b = bk.scan_browser_domains(ZDIR)
+            self.assertEqual((ru_b, other_b), ([], []))
+            self.assertEqual(seen_b, ["Chrome"])
+            fake_conn.close.assert_called_once()
+            self.assertTrue(temp_paths)
+            self.assertFalse(Path(temp_paths[0]).exists())
+
+        # 11. TgTrafficTracker unchanged polls preserve speed without 0 B/s flicker or delta spike
+        tracker = mt.TgTrafficTracker()
+        self.assertEqual(tracker.update(1000, 2000, now=10.0), (0.0, 0.0, 0.0))
+        up1, dn1, tot1 = tracker.update(2000, 4000, now=20.0)
+        self.assertAlmostEqual(up1, 100.0)
+        self.assertAlmostEqual(dn1, 200.0)
+        self.assertAlmostEqual(tot1, 300.0)
+        # Unchanged poll 2s later preserves previous rate
+        self.assertEqual(tracker.update(2000, 4000, now=22.0), (up1, dn1, tot1))
+        # Next flush 10s after prev_ts uses full 10s dt, not 2s
+        up2, dn2, tot2 = tracker.update(3000, 6000, now=30.0)
+        self.assertAlmostEqual(up2, 100.0)
+        self.assertAlmostEqual(dn2, 200.0)
+        # Stale >35s decays to 0
+        self.assertEqual(tracker.update(3000, 6000, now=66.0), (0.0, 0.0, 0.0))
+
+        # 12. parse_strategy_bat trailing whitespace after '^' and case-insensitive %VAR%
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = _create_synthetic_zapret(Path(tmp))
+            (sdir / "space_caret.bat").write_text(
+                'start "zapret: test" /min "%bin%winws2.exe" --wf-tcp=443 --blob=foo:@"%bin%foo.bin" ^   \n'
+                '  --hostlist="%lists%list-general.txt" --lua-init=@"%lua%lib.lua"\n',
+                encoding="utf-8",
+            )
+            parsed_sc = bk.parse_strategy_bat(str(sdir), "space_caret.bat")
+            self.assertNotIn("^", parsed_sc)
+            self.assertNotIn("%bin%", parsed_sc)
+            self.assertNotIn("%lists%", parsed_sc)
+            self.assertNotIn("%lua%", parsed_sc)
+            self.assertIn("--hostlist=", parsed_sc)
+
+        # 13. run_diagnostics OneDrive forward-slash/case-insensitive detection
+        with mock.patch.dict(os.environ, {"OneDrive": r"C:\Users\Demo\OneDrive"}), mock.patch.object(
+            bk, "query_service_state", return_value="RUNNING"
+        ), mock.patch.object(bk, "_run_cmd", return_value=(0, "Receive Window\nTimestamps : enabled", "")), mock.patch.object(
+            bk, "check_hosts_status", return_value=(True, "ok", "")
+        ):
+            od_items = bk.run_diagnostics("c:/users/demo/onedrive/Zapret")
+        od_item = next(d for d in od_items if d.key == "onedrive")
+        self.assertEqual(od_item.status, "error")
+
+        # 14. SparklineWidget headless QPixmap rendering with NaN, flat non-zero, and 1-point segment
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtGui import QPixmap
+        from PySide6.QtWidgets import QApplication
+        from zapret_gui.widgets import SparklineWidget
+
+        app = QApplication.instance() or QApplication([])
+        _ = app
+        for series in ([float("nan"), 5.0, 5.0, float("inf"), 5.0], [None, 42.0, None], []):
+            w = SparklineWidget(32, "#10B981")
+            w.resize(120, 32)
+            w.set_values(series)
+            pix = QPixmap(w.size())
+            w.render(pix)
+            self.assertFalse(pix.isNull())
 
 
 if __name__ == "__main__":

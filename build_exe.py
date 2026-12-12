@@ -15,6 +15,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from zapret_gui import APP_VERSION
+from zapret_gui.backend import get_local_version
 
 ASSETS_DIR = ROOT / "assets"
 VENDOR_ZAPRET_DIR = ROOT / "vendor" / "zapret-2.0.0"
@@ -151,11 +152,22 @@ def generate_ico(ico_path: Path) -> None:
 
 
 def write_readme(target_dir: Path) -> None:
-    title = f"Zapret Manager v{APP_VERSION} (Portable, Zapret 2.0.0 + TG WS Proxy v1.12.0)"
+    zapret_ver = get_local_version(str(VENDOR_ZAPRET_DIR))
+    if not zapret_ver or zapret_ver.lower() == "unknown":
+        zapret_ver = "2.0.0"
+
+    tg_ver = "1.12.0"
+    tg_ver_file = VENDOR_TG_PROXY_DIR / "version.txt"
+    if tg_ver_file.is_file():
+        raw_tg_ver = tg_ver_file.read_text(encoding="utf-8", errors="ignore").strip().lstrip("vV")
+        if raw_tg_ver:
+            tg_ver = raw_tg_ver
+
+    title = f"Zapret Manager v{APP_VERSION} (Portable, Zapret {zapret_ver} + TG WS Proxy v{tg_ver})"
     readme_text = (
         f"{title}\n"
         f"{'=' * len(title)}\n\n"
-        "Zapret 2.0.0 (папка zapret\\) и TG WS Proxy v1.12.0 (папка tg-proxy\\) уже\n"
+        f"Zapret {zapret_ver} (папка zapret\\) и TG WS Proxy v{tg_ver} (папка tg-proxy\\) уже\n"
         "встроены внутрь — отдельно ничего скачивать не нужно. Оба компонента умеют\n"
         "автоматически проверять и скачивать обновления с официального GitHub Flowseal.\n\n"
         "Инструкция по запуску:\n"
@@ -197,20 +209,92 @@ def bundle_tg_proxy() -> None:
         raise FileNotFoundError(f"Bundled TG WS Proxy missing: {exe}")
     if BUNDLED_TG_PROXY_DIR.exists():
         shutil.rmtree(BUNDLED_TG_PROXY_DIR)
-    shutil.copytree(VENDOR_TG_PROXY_DIR, BUNDLED_TG_PROXY_DIR)
+    BUNDLED_TG_PROXY_DIR.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(exe, BUNDLED_TG_PROXY_DIR / "TgWsProxy_windows.exe")
+    ver_file = VENDOR_TG_PROXY_DIR / "version.txt"
+    if ver_file.is_file():
+        shutil.copy2(ver_file, BUNDLED_TG_PROXY_DIR / "version.txt")
+
+
+def prune_qt_bloat(app_dir: Path) -> tuple[int, int]:
+    """Remove unused Qt6 DLLs, plugins, and non-RU/EN translations from PyInstaller output."""
+    qt_dir = app_dir / "_internal" / "PySide6"
+    if not qt_dir.is_dir():
+        return 0, 0
+
+    removed_count = 0
+    freed_bytes = 0
+
+    def _remove_file(p: Path) -> None:
+        nonlocal removed_count, freed_bytes
+        if p.is_file():
+            freed_bytes += p.stat().st_size
+            p.unlink()
+            removed_count += 1
+
+    def _remove_dir(d: Path) -> None:
+        nonlocal removed_count, freed_bytes
+        if d.is_dir():
+            for child in d.rglob("*"):
+                if child.is_file():
+                    freed_bytes += child.stat().st_size
+                    removed_count += 1
+            shutil.rmtree(d)
+
+    dll_patterns = (
+        "opengl32sw.dll",
+        "Qt6Quick*.dll",
+        "Qt6Qml*.dll",
+        "Qt6Pdf*.dll",
+        "Qt6OpenGL*.dll",
+        "Qt6Network*.dll",
+        "Qt6Svg*.dll",
+        "Qt6VirtualKeyboard*.dll",
+    )
+    for pat in dll_patterns:
+        for dll in qt_dir.glob(pat):
+            _remove_file(dll)
+
+    plugins_dir = qt_dir / "plugins"
+    if plugins_dir.is_dir():
+        _remove_file(plugins_dir / "platforms" / "qdirect2d.dll")
+        for img_name in ("qtiff.dll", "qjpeg.dll", "qwebp.dll", "qpdf.dll", "qsvg.dll"):
+            _remove_file(plugins_dir / "imageformats" / img_name)
+        for sub_dir in ("iconengines", "networkinformation", "tls", "platforminputcontexts"):
+            _remove_dir(plugins_dir / sub_dir)
+
+    translations_dir = qt_dir / "translations"
+    if translations_dir.is_dir():
+        for qm in translations_dir.glob("*.qm"):
+            low_name = qm.name.lower()
+            if not (low_name.endswith("_ru.qm") or low_name.endswith("_en.qm")):
+                _remove_file(qm)
+
+    print(f"Pruned Qt6 bloat: {removed_count} items ({freed_bytes / (1024 * 1024):.2f} MB)")
+    return removed_count, freed_bytes
 
 
 def verify_privacy(target_dir: Path) -> None:
+    forbidden_names = {"app_config.json", "strategy_history.json", "config.json"}
+    for path in target_dir.rglob("*"):
+        if not path.is_file():
+            continue
+        low_name = path.name.lower()
+        if low_name in forbidden_names or low_name.endswith(".log") or low_name.endswith(".lock"):
+            raise RuntimeError(f"Privacy guard triggered: runtime file found at {path}")
+
     local_user = Path.home().name.strip().lower()
     lists_dir = target_dir / "zapret" / "lists"
 
-    scan_targets = list(lists_dir.glob("*.txt"))
-    readme = target_dir / "README.txt"
-    if readme.is_file():
-        scan_targets.append(readme)
-
     if len(local_user) >= 3:
-        for path in scan_targets:
+        for path in target_dir.rglob("*"):
+            if not path.is_file():
+                continue
+            rel_parts = path.relative_to(target_dir).parts
+            if rel_parts and rel_parts[0].lower() == "_internal":
+                continue
+            if path.suffix.lower() not in {".txt", ".json", ".md"}:
+                continue
             low = path.read_text(encoding="utf-8", errors="ignore").lower()
             if local_user in low:
                 raise RuntimeError(f"Privacy guard triggered: found local username in {path}")
@@ -227,6 +311,8 @@ def verify_privacy(target_dir: Path) -> None:
                 raise RuntimeError(
                     f"Privacy guard triggered: unexpected user entry '{entry}' in {fpath}"
                 )
+
+    print("PRIVACY SCAN CLEAN")
 
 
 def dir_size_bytes(path: Path) -> int:
@@ -293,6 +379,8 @@ def build() -> None:
         "ZapretManager",
         "--distpath",
         str(STAGE_DIST_DIR),
+        "--specpath",
+        str(ROOT / "build"),
         "--icon",
         str(ico_path),
         "--paths",
@@ -303,6 +391,7 @@ def build() -> None:
     cmd.append(str(ROOT / "run_gui.pyw"))
 
     subprocess.run(cmd, cwd=str(ROOT), check=True)
+    prune_qt_bloat(APP_DIR)
 
     for leaked_name in ("app_config.json", "strategy_history.json"):
         leaked_file = APP_DIR / leaked_name

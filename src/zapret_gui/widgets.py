@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QThread, QTimer, Signal
@@ -7,7 +8,6 @@ from PySide6.QtGui import (
     QColor,
     QFontMetrics,
     QLinearGradient,
-    QMouseEvent,
     QPainter,
     QPainterPath,
     QPen,
@@ -764,7 +764,7 @@ class SparklineWidget(QWidget):
             p.drawLine(QPointF(pad_x, pad_y + plot_h * 0.5), QPointF(w - pad_x, pad_y + plot_h * 0.5))
             p.drawLine(QPointF(pad_x, base_y), QPointF(w - pad_x, base_y))
 
-        valid = [v for v in self._values if v is not None]
+        valid = [v for v in self._values if v is not None and math.isfinite(v)]
         if len(valid) < 2:
             p.setPen(QPen(QColor("#243042"), 1.0, Qt.PenStyle.DashLine))
             p.drawLine(QPointF(pad_x, base_y - 2.0), QPointF(w - pad_x, base_y - 2.0))
@@ -779,9 +779,10 @@ class SparklineWidget(QWidget):
 
         lo = min(valid)
         hi = max(valid)
-        span = (hi - lo) if (hi - lo) > 1e-6 else max(abs(hi) * 0.25, 1.0)
+        is_flat = (hi - lo) <= 1e-6
+        span = (hi - lo) if not is_flat else max(abs(hi) * 0.25, 1.0)
         lo_pad = max(0.0, lo - span * 0.12)
-        hi_pad = lo_pad + span * 1.24 if (hi - lo) <= 1e-6 else hi + span * 0.12
+        hi_pad = lo_pad + span * 1.24 if is_flat else hi + span * 0.12
         norm_span = max(1e-6, hi_pad - lo_pad)
 
         n = len(self._values)
@@ -794,13 +795,16 @@ class SparklineWidget(QWidget):
 
         for idx, val in enumerate(self._values):
             x = pad_x + idx * step_x
-            if val is None:
+            if val is None or not math.isfinite(val):
                 if current_seg:
                     segments.append(current_seg)
                     current_seg = []
                 fail_pts.append(QPointF(x, base_y - 2.0))
                 continue
-            ratio = max(0.0, min(1.0, (val - lo_pad) / norm_span))
+            if is_flat:
+                ratio = 0.5 if val > 0.0 else 0.0
+            else:
+                ratio = max(0.0, min(1.0, (val - lo_pad) / norm_span))
             y = base_y - ratio * plot_h
             pt = QPointF(x, y)
             current_seg.append(pt)
@@ -830,6 +834,10 @@ class SparklineWidget(QWidget):
                     line_path.lineTo(pt)
                 p.setPen(QPen(self._color, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
                 p.drawPath(line_path)
+            elif len(seg) == 1:
+                p.setBrush(self._color)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.drawEllipse(seg[0], 2.2, 2.2)
 
         p.setPen(Qt.PenStyle.NoPen)
         if fail_pts:

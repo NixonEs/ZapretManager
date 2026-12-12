@@ -258,8 +258,20 @@ def _is_trusted_https_url(url: str, allowed_hosts: frozenset[str]) -> bool:
     return parsed.hostname.lower() in allowed_hosts
 
 
-def is_trusted_download_url(url: str) -> bool:
-    return _is_trusted_https_url(url, TRUSTED_DOWNLOAD_HOSTS)
+def is_trusted_download_url(url: str, repo_prefix: Optional[str] = None) -> bool:
+    if not _is_trusted_https_url(url, TRUSTED_DOWNLOAD_HOSTS):
+        return False
+    if not repo_prefix:
+        return True
+    parsed = urllib.parse.urlparse(url.strip())
+    host = (parsed.hostname or "").lower()
+    path = parsed.path.lower()
+    pref = repo_prefix.strip("/").lower()
+    if host in ("github.com", "raw.githubusercontent.com"):
+        return path.startswith(f"/{pref}/") or path == f"/{pref}"
+    if host == "api.github.com":
+        return path.startswith(f"/repos/{pref}/") or path == f"/repos/{pref}"
+    return True
 
 
 def is_trusted_release_url(url: str) -> bool:
@@ -305,6 +317,7 @@ class ReleaseInfo:
     update_available: bool
     release_url: str
     zip_url: str
+    sha256: str = ""
     release_notes: str = ""
     error: str = ""
 
@@ -800,6 +813,17 @@ def parse_strategy_bat(zdir: str, bat_name: str) -> str:
     captured_parts: list[str] = ["--chdir"]
     capture = 0
 
+    _BAT_VAR_PATTERNS = (
+        (re.compile(r"%BIN%", re.IGNORECASE), ".\\"),
+        (re.compile(r"%LISTS%", re.IGNORECASE), "..\\lists\\"),
+        (re.compile(r"%LUA%", re.IGNORECASE), "..\\lua\\"),
+        (re.compile(r"%GameFilter%", re.IGNORECASE), gf.game_filter_arg),
+        (re.compile(r"%GameFilterTCP%", re.IGNORECASE), gf.game_filter_tcp_arg),
+        (re.compile(r"%GameFilterUDP%", re.IGNORECASE), gf.game_filter_udp_arg),
+        (re.compile(r"%YoutubeWSOptions%", re.IGNORECASE), yt_opts),
+        (re.compile(r"%YoutubeWSProfile%", re.IGNORECASE), yt_profile),
+    )
+
     for raw_line in lines:
         stripped = raw_line.strip()
         if not stripped:
@@ -819,7 +843,7 @@ def parse_strategy_bat(zdir: str, bat_name: str) -> str:
                 continue
 
         if capture == 1:
-            line = line.rstrip("\r\n")
+            line = line.rstrip(" \t\r\n")
             if line.endswith("^"):
                 line = line[:-1]
             else:
@@ -830,18 +854,8 @@ def parse_strategy_bat(zdir: str, bat_name: str) -> str:
             if line.endswith(" "):
                 line = line[:-1]
 
-            replacements = {
-                "%BIN%": ".\\",
-                "%LISTS%": "..\\lists\\",
-                "%LUA%": "..\\lua\\",
-                "%GameFilter%": gf.game_filter_arg,
-                "%GameFilterTCP%": gf.game_filter_tcp_arg,
-                "%GameFilterUDP%": gf.game_filter_udp_arg,
-                "%YoutubeWSOptions%": yt_opts,
-                "%YoutubeWSProfile%": yt_profile,
-            }
-            for k, v in replacements.items():
-                line = line.replace(k, v)
+            for pat, repl in _BAT_VAR_PATTERNS:
+                line = pat.sub(lambda _m, r=repl: r, line)
 
             captured_parts.append(line)
             if capture == 2:
@@ -1067,27 +1081,48 @@ def check_service_acl_risky(zdir: str) -> tuple[bool, str]:
     if rc != 0 or not out:
         return False, "Не удалось проверить права ACL каталога bin\\"
 
-    user_principals = (
-        "builtin\\users:",
-        "builtin\\пользователи:",
-        "everyone:",
-        "все:",
-        "authenticated users:",
-        "прошедшие проверку:",
-        "s-1-5-32-545:",
-        "s-1-1-0:",
-        "s-1-5-11:",
+    allowed_principals = frozenset(
+        {
+            "nt authority\\system",
+            "nt authority\\система",
+            "builtin\\administrators",
+            "builtin\\администраторы",
+            "nt service\\trustedinstaller",
+            "*s-1-5-18",
+            "s-1-5-18",
+            "*s-1-5-32-544",
+            "s-1-5-32-544",
+            "*s-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+            "s-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+        }
     )
+    prefix_raw = str(bin_dir).strip().lower()
+    prefix_res = ""
+    try:
+        prefix_res = str(bin_dir.resolve()).strip().lower()
+    except OSError:
+        pass
+
     for raw_line in out.splitlines():
-        low = raw_line.strip().lower()
-        if not low:
+        line = raw_line.strip()
+        if not line:
             continue
-        if any(up in low for up in user_principals):
-            if re.search(r"\((?:[^)]*,)?(?:f|m|w|wd|ad|wea|wa)(?:,[^)]*)?\)", low):
-                return (
-                    True,
-                    "Обычные пользователи имеют право записи в bin\\ — рекомендуется ограничить права ACL для защиты службы SYSTEM.",
-                )
+        low = line.lower()
+        for pref in (prefix_res, prefix_raw):
+            if pref and low.startswith(pref):
+                line = line[len(pref) :].strip()
+                break
+        if ":" not in line:
+            continue
+        principal_raw, perms = line.split(":", 1)
+        principal = principal_raw.strip().lower()
+        if not principal or principal in allowed_principals:
+            continue
+        if re.search(r"\((?:[^)]*,)?(?:f|m|w|wd|ad|wea|wa)(?:,[^)]*)?\)", perms, re.IGNORECASE):
+            return (
+                True,
+                f"Обнаружены права записи ({principal_raw.strip()}) в bin\\ — рекомендуется ограничить права ACL для защиты службы SYSTEM.",
+            )
     return False, "Права доступа к bin\\ защищены (запись только у SYSTEM и Администраторов)"
 
 
@@ -1615,6 +1650,7 @@ def scan_browser_domains(zdir: str) -> tuple[list[tuple[str, int]], list[tuple[s
         browsers_seen.append(bname)
         tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".db")
         tmp.close()
+        conn: Optional[sqlite3.Connection] = None
         try:
             shutil.copy2(path, tmp.name)
             conn = sqlite3.connect(tmp.name)
@@ -1635,10 +1671,14 @@ def scan_browser_domains(zdir: str) -> tuple[list[tuple[str, int]], list[tuple[s
                         counts[base] += vc or 1
                 except Exception:
                     continue
-            conn.close()
         except Exception:
             pass
         finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
             try:
                 os.unlink(tmp.name)
             except Exception:
@@ -1674,8 +1714,15 @@ def run_diagnostics(zdir: str) -> list[DiagnosticItem]:
             ),
         )
     )
-    onedrive = os.environ.get("OneDrive", "")
-    in_onedrive = bool(onedrive and zdir.lower().startswith(onedrive.lower() + "\\"))
+    onedrive = os.environ.get("OneDrive", "").strip()
+    in_onedrive = False
+    if onedrive and zdir and zdir.strip():
+        try:
+            norm_z = os.path.normcase(os.path.abspath(zdir))
+            norm_od = os.path.normcase(os.path.abspath(onedrive))
+            in_onedrive = norm_z == norm_od or norm_z.startswith(norm_od + os.sep)
+        except OSError:
+            in_onedrive = False
     items.append(
         DiagnosticItem(
             key="onedrive",
@@ -2077,18 +2124,19 @@ def get_latest_release_info(zdir: str) -> ReleaseInfo:
             error=f"Ошибка проверки обновлений: {exc}",
         )
 
-    if not remote_ver:
+    if not remote_ver or not re.fullmatch(r"[0-9A-Za-z._-]+", remote_ver):
         return ReleaseInfo(
             local_version=local_ver,
             remote_version="",
             update_available=False,
             release_url="",
             zip_url="",
-            error="Не удалось прочитать номер версии на GitHub.",
+            error="Не удалось прочитать корректный номер версии на GitHub.",
         )
 
     rel_url = f"{GITHUB_RELEASE_URL}{remote_ver}"
     zip_url = GITHUB_ZIP_FALLBACK_TEMPLATE.format(ver=remote_ver)
+    zip_sha256 = ""
     notes = ""
 
     try:
@@ -2099,7 +2147,7 @@ def get_latest_release_info(zdir: str) -> ReleaseInfo:
         )
         data = json.loads(api_raw.decode("utf-8", errors="ignore"))
         tag = str(data.get("tag_name") or "").strip()
-        if tag:
+        if tag and re.fullmatch(r"[0-9A-Za-z._-]+", tag):
             if is_newer_version(tag, remote_ver):
                 remote_ver = tag
             cand_rel_url = str(data.get("html_url") or "")
@@ -2109,8 +2157,14 @@ def get_latest_release_info(zdir: str) -> ReleaseInfo:
             for asset in data.get("assets", []):
                 name = str(asset.get("name") or "").lower()
                 dl = str(asset.get("browser_download_url") or "")
-                if name.endswith(".zip") and is_trusted_download_url(dl):
+                if name.endswith(".zip") and is_trusted_download_url(
+                    dl, repo_prefix="Flowseal/zapret-discord-youtube"
+                ):
                     zip_url = dl
+                    dig = str(asset.get("digest") or "").strip()
+                    m_dig = re.fullmatch(r"sha256:([0-9a-fA-F]{64})", dig, re.IGNORECASE)
+                    if m_dig:
+                        zip_sha256 = m_dig.group(1).lower()
                     break
     except Exception:
         pass
@@ -2121,6 +2175,7 @@ def get_latest_release_info(zdir: str) -> ReleaseInfo:
         update_available=is_newer_version(remote_ver, local_ver),
         release_url=rel_url,
         zip_url=zip_url,
+        sha256=zip_sha256,
         release_notes=notes,
     )
 
@@ -2215,6 +2270,8 @@ def apply_zapret_archive(
         chk_upd_was_enabled = (target / "utils" / "check_updates.enabled").is_file()
         chk_upd_bytes = (target / "utils" / "check_updates.enabled").read_bytes() if chk_upd_was_enabled else None
         prev_ipset_mode, _, _ = get_ipset_info(zdir)
+        prev_ipset_bytes = (target / "lists" / "ipset-all.txt").read_bytes() if (target / "lists" / "ipset-all.txt").is_file() else None
+        prev_ipset_bak_bytes = (target / "lists" / "ipset-all.txt.backup").read_bytes() if (target / "lists" / "ipset-all.txt.backup").is_file() else None
         vbs_bytes = (target / "Zapret Manager.vbs").read_bytes() if (target / "Zapret Manager.vbs").is_file() else None
 
         rollback_dir = tmp_path / "rollback"
@@ -2267,6 +2324,11 @@ def apply_zapret_archive(
                 ipset_backup = target / "lists" / "ipset-all.txt.backup"
                 if new_ipset_mode == "loaded" and ipset_file.is_file():
                     shutil.copy2(ipset_file, ipset_backup)
+                elif not ipset_backup.is_file():
+                    if prev_ipset_bak_bytes is not None:
+                        ipset_backup.write_bytes(prev_ipset_bak_bytes)
+                    elif prev_ipset_mode == "loaded" and prev_ipset_bytes is not None:
+                        ipset_backup.write_bytes(prev_ipset_bytes)
                 if prev_ipset_mode in ("none", "any", "loaded") and prev_ipset_mode != new_ipset_mode:
                     set_ipset_mode(zdir, prev_ipset_mode)
 
@@ -2317,8 +2379,8 @@ def download_and_update_zapret(
 ) -> tuple[bool, str]:
     if not release.zip_url:
         return False, "Не указана ссылка на ZIP-архив релиза."
-    if not is_trusted_download_url(release.zip_url):
-        return False, "Отклонена ссылка на ZIP-архив с недоверенного домена."
+    if not is_trusted_download_url(release.zip_url, repo_prefix="Flowseal/zapret-discord-youtube"):
+        return False, "Отклонена ссылка на ZIP-архив с недоверенного домена или чужого репозитория."
     if status_cb:
         status_cb(f"Скачивание релиза {release.remote_version}...")
     try:
@@ -2328,6 +2390,8 @@ def download_and_update_zapret(
 
     if len(payload) < 1024 or not payload.startswith(b"PK"):
         return False, "Скачанный файл не является корректным ZIP-архивом."
+    if release.sha256 and not verify_sha256_bytes(payload, release.sha256):
+        return False, "Контрольная сумма SHA-256 архива Zapret не совпала! Обновление отменено."
 
     dl_stage = _create_secure_staging_dir(prefix="zapret_dl_")
     tmp_zip = dl_stage / "release.zip"
@@ -2336,15 +2400,6 @@ def download_and_update_zapret(
         return apply_zapret_archive(zdir, tmp_zip, status_cb=status_cb, manage_service=True)
     finally:
         shutil.rmtree(dl_stage, ignore_errors=True)
-
-
-def check_github_updates(zdir: str) -> tuple[bool, str, Optional[str]]:
-    rel = get_latest_release_info(zdir)
-    if rel.error:
-        return False, rel.error, None
-    if not rel.update_available:
-        return True, f"Установлена актуальная версия: {rel.local_version}", None
-    return True, f"Доступна новая версия: {rel.remote_version} (у вас {rel.local_version})", rel.release_url
 
 
 def update_ipset_list(zdir: str) -> tuple[bool, str]:
@@ -2387,6 +2442,7 @@ def validate_hosts_lines(raw_text: str) -> tuple[list[str], list[str]]:
             or ip_obj.is_loopback
             or ip_obj.is_link_local
             or ip_obj.is_reserved
+            or ip_obj.is_private
         ):
             rejected.append(line_no_comment)
             continue
@@ -2448,8 +2504,10 @@ def apply_hosts_missing_lines(remote_txt: str) -> tuple[bool, str]:
 
     hosts_path = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "drivers" / "etc" / "hosts"
     backup_path = hosts_path.with_name("hosts.zapret-backup")
+    hosts_path.parent.mkdir(parents=True, exist_ok=True)
     local_txt = hosts_path.read_text(encoding="utf-8", errors="ignore") if hosts_path.is_file() else ""
-    shutil.copy2(hosts_path, backup_path)
+    if hosts_path.is_file() and not backup_path.exists():
+        shutil.copy2(hosts_path, backup_path)
 
     existing = {
         " ".join(l.split("#", 1)[0].split()).lower()
@@ -2957,7 +3015,7 @@ def parse_app_release_payload(data: dict[str, Any], local_version: str = APP_VER
         orig_name = str(asset.get("name") or "").strip()
         name = orig_name.lower()
         dl = str(asset.get("browser_download_url") or "").strip()
-        if not dl or not is_trusted_download_url(dl):
+        if not dl or not is_trusted_download_url(dl, repo_prefix="NixonEs/ZapretManager"):
             continue
         if name.endswith(".zip"):
             if "zapretmanager" in name and not zip_url:
@@ -3084,9 +3142,9 @@ def download_and_launch_app_update(rel: AppReleaseInfo) -> tuple[bool, bool, str
         )
     if not rel.zip_url:
         return False, False, "В релизе на GitHub не найден ZIP-архив для скачивания."
-    if not is_trusted_download_url(rel.zip_url):
+    if not is_trusted_download_url(rel.zip_url, repo_prefix="NixonEs/ZapretManager"):
         return False, False, "Отклонена ссылка на обновление с недоверенного домена."
-    if not rel.sha256_url or not is_trusted_download_url(rel.sha256_url):
+    if not rel.sha256_url or not is_trusted_download_url(rel.sha256_url, repo_prefix="NixonEs/ZapretManager"):
         return (
             False,
             False,

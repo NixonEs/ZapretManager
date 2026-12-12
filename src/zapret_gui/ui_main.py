@@ -6,12 +6,11 @@ import webbrowser
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QPoint, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QPoint, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QCloseEvent, QColor, QKeySequence, QResizeEvent, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
-    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -21,15 +20,12 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QMainWindow,
     QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
-    QRadioButton,
     QScrollArea,
     QSizePolicy,
     QStackedWidget,
@@ -37,7 +33,6 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
-    QTextEdit,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -50,7 +45,6 @@ from . import tg_proxy as tg
 from .config import (
     AppConfig,
     SAFE_SYSTEM_ZAPRET_DIR,
-    get_bundled_tg_proxy_exe,
     get_bundled_zapret_dir,
     is_path_risky_for_service,
     load_config,
@@ -58,6 +52,7 @@ from .config import (
 )
 from .help_content import HELP_SECTIONS, TOOLTIPS
 from .theme import DARK_QSS, ZapretStyle, create_app_icon, create_nav_icon
+from .ui_dialogs import AutoStrategyDialog, BrowserScanDialog, _detach_running_thread
 from .widgets import (
     Card,
     CollapsibleLogDrawer,
@@ -77,315 +72,6 @@ from .widgets import (
 )
 
 
-_ORPHAN_WORKERS: list[QThread] = []
-
-
-def _detach_running_thread(thread: QThread) -> None:
-    if thread not in _ORPHAN_WORKERS:
-        _ORPHAN_WORKERS.append(thread)
-
-    def _on_orphan_done() -> None:
-        if thread in _ORPHAN_WORKERS:
-            _ORPHAN_WORKERS.remove(thread)
-        thread.deleteLater()
-
-    thread.finished.connect(_on_orphan_done)
-
-
-class BrowserScanDialog(QDialog):
-    def __init__(
-        self,
-        ru_items: list[tuple[str, int]],
-        other_items: list[tuple[str, int]],
-        browsers: list[str],
-        parent: QWidget | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Анализ истории браузеров")
-        self.resize(620, 520)
-        self.selected_domains: list[str] = []
-
-        lay = QVBoxLayout(self)
-        lay.setSpacing(10)
-
-        b_str = ", ".join(browsers) if browsers else "не найдены"
-        info = QLabel(
-            f"Проверенные браузеры: {b_str}.\n"
-            "Ниже показаны частые домены из истории, которых ещё нет в исключениях (list-exclude-user.txt). "
-            "Отметьте нужные и выберите, куда добавить."
-        )
-        info.setWordWrap(True)
-        info.setObjectName("MutedText")
-        lay.addWidget(info)
-
-        tabs = QTabWidget()
-        self.ru_list = self._make_list(ru_items)
-        self.other_list = self._make_list(other_items)
-        tabs.addTab(self.ru_list, f"Российские и СНГ ({len(ru_items)})")
-        tabs.addTab(self.other_list, f"Зарубежные и прочие ({len(other_items)})")
-        lay.addWidget(tabs)
-
-        btn_row = QHBoxLayout()
-        sel_all_ru = QPushButton("Выбрать все RU/СНГ")
-        sel_all_ru.clicked.connect(lambda: self._check_all(self.ru_list, True))
-        clear_btn = QPushButton("Снять выбор")
-        clear_btn.clicked.connect(self._uncheck_all)
-        btn_row.addWidget(sel_all_ru)
-        btn_row.addWidget(clear_btn)
-        btn_row.addStretch()
-
-        add_excl = QPushButton("Добавить в исключения")
-        add_excl.setObjectName("PrimaryBtn")
-        add_excl.clicked.connect(lambda: self._finish("exclude"))
-
-        add_gen = QPushButton("Добавить в обход DPI")
-        add_gen.clicked.connect(lambda: self._finish("general"))
-
-        cancel = QPushButton("Отмена")
-        cancel.clicked.connect(self.reject)
-
-        btn_row.addWidget(add_excl)
-        btn_row.addWidget(add_gen)
-        btn_row.addWidget(cancel)
-        lay.addLayout(btn_row)
-
-        self.target_mode = "exclude"
-
-    def _make_list(self, items: list[tuple[str, int]]) -> QListWidget:
-        lw = QListWidget()
-        for dom, cnt in items:
-            it = QListWidgetItem(f"{dom}   (визитов: {cnt})")
-            it.setData(Qt.ItemDataRole.UserRole, dom)
-            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            it.setCheckState(Qt.CheckState.Unchecked)
-            lw.addItem(it)
-        return lw
-
-    def _check_all(self, lw: QListWidget, state: bool) -> None:
-        cs = Qt.CheckState.Checked if state else Qt.CheckState.Unchecked
-        for i in range(lw.count()):
-            lw.item(i).setCheckState(cs)
-
-    def _uncheck_all(self) -> None:
-        self._check_all(self.ru_list, False)
-        self._check_all(self.other_list, False)
-
-    def _finish(self, mode: str) -> None:
-        chosen: list[str] = []
-        for lw in (self.ru_list, self.other_list):
-            for i in range(lw.count()):
-                it = lw.item(i)
-                if it.checkState() == Qt.CheckState.Checked:
-                    chosen.append(str(it.data(Qt.ItemDataRole.UserRole)))
-        if not chosen:
-            QMessageBox.information(self, "Ничего не выбрано", "Отметьте хотя бы один домен.")
-            return
-        self.selected_domains = chosen
-        self.target_mode = mode
-        self.accept()
-
-
-class _BenchmarkWorker(QThread):
-    step_done = Signal(int, int, object)
-    finished_bench = Signal(bool, object, str)
-
-    def __init__(self, zdir: str, strategies: list[str], cancel_ev: threading.Event) -> None:
-        super().__init__()
-        self._zdir = zdir
-        self._strategies = strategies
-        self._cancel_ev = cancel_ev
-
-    def run(self) -> None:
-        ok, ranked, summary = bk.benchmark_strategies(
-            self._zdir,
-            self._strategies,
-            self._cancel_ev,
-            on_result=lambda d, t, r: self.step_done.emit(d, t, r),
-        )
-        self.finished_bench.emit(ok, ranked, summary)
-
-
-class AutoStrategyDialog(QDialog):
-    def __init__(self, zdir: str, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._zdir = zdir
-        self._cancel_ev = threading.Event()
-        self._worker: _BenchmarkWorker | None = None
-        self._results: list[bk.StrategyBenchResult] = []
-        self.selected_strategy: str = ""
-
-        self.setWindowTitle("Автоподбор лучшей стратегии Zapret")
-        self.resize(780, 560)
-        lay = QVBoxLayout(self)
-        lay.setSpacing(10)
-
-        info = QLabel(
-            "Программа по очереди запустит стратегии с вашими текущими настройками YouTube WS и Game Filter, "
-            "проверит доступность YouTube, Discord и Cloudflare, а затем покажет рейтинг. "
-            "На время проверки активная служба zapret временно приостанавливается и затем возвращается."
-        )
-        info.setWordWrap(True)
-        info.setObjectName("MutedText")
-        lay.addWidget(info)
-
-        mode_row = QHBoxLayout()
-        self.rb_quick = QRadioButton("Быстрый подбор (топ-10 стратегий, ~40 сек)")
-        self.rb_quick.setChecked(True)
-        self.rb_full = QRadioButton("Полный подбор (все 24 стратегии, ~2–3 мин)")
-        mode_row.addWidget(self.rb_quick)
-        mode_row.addWidget(self.rb_full)
-        mode_row.addStretch()
-        lay.addLayout(mode_row)
-
-        prog_row = QHBoxLayout()
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 100)
-        self.progress.setValue(0)
-        self.lbl_status = QLabel("Готово к запуску.")
-        self.lbl_status.setObjectName("MutedText")
-        prog_row.addWidget(self.progress, 1)
-        prog_row.addWidget(self.lbl_status)
-        lay.addLayout(prog_row)
-
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["Стратегия", "Доступно", "Средняя задержка", "Детали"])
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        self.table.setAlternatingRowColors(True)
-        self.table.verticalHeader().setVisible(False)
-        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        lay.addWidget(self.table, 1)
-
-        btns = QHBoxLayout()
-        self.btn_start = QPushButton("Начать подбор")
-        self.btn_start.setObjectName("PrimaryBtn")
-        self.btn_start.clicked.connect(self._on_start)
-        self.btn_stop = QPushButton("Остановить")
-        self.btn_stop.setObjectName("DangerBtn")
-        self.btn_stop.setEnabled(False)
-        self.btn_stop.clicked.connect(self._on_stop)
-        self.btn_apply = QPushButton("Установить выбранную стратегию")
-        self.btn_apply.setObjectName("SuccessBtn")
-        self.btn_apply.setEnabled(False)
-        self.btn_apply.clicked.connect(self._on_apply)
-        self.btn_close = QPushButton("Закрыть")
-        self.btn_close.clicked.connect(self.reject)
-
-        btns.addWidget(self.btn_start)
-        btns.addWidget(self.btn_stop)
-        btns.addStretch()
-        btns.addWidget(self.btn_apply)
-        btns.addWidget(self.btn_close)
-        lay.addLayout(btns)
-
-    def _on_start(self) -> None:
-        strategies = bk.select_benchmark_strategies(self._zdir, full=self.rb_full.isChecked())
-        if not strategies:
-            QMessageBox.warning(self, "Стратегии", "Не найдено ни одного .bat файла стратегии.")
-            return
-        self._cancel_ev.clear()
-        self._results = []
-        self.table.setRowCount(0)
-        self.progress.setRange(0, len(strategies))
-        self.progress.setValue(0)
-        self.lbl_status.setText(f"Проверка 0 из {len(strategies)}...")
-        self.btn_start.setEnabled(False)
-        self.btn_stop.setEnabled(True)
-        self.btn_apply.setEnabled(False)
-
-        self._worker = _BenchmarkWorker(self._zdir, strategies, self._cancel_ev)
-        self._worker.step_done.connect(self._on_step)
-        self._worker.finished_bench.connect(self._on_finished)
-        self._worker.start()
-
-    def _on_stop(self) -> None:
-        self._cancel_ev.set()
-        self.btn_stop.setEnabled(False)
-        self.lbl_status.setText("Остановка после текущей стратегии...")
-
-    def _render_table(self, items: list[bk.StrategyBenchResult]) -> None:
-        self.table.setRowCount(len(items))
-        for row, r in enumerate(items):
-            self.table.setItem(row, 0, QTableWidgetItem(r.bat_name))
-            ok_item = QTableWidgetItem(f"{r.ok_count}/{r.total_count}")
-            if r.ok_count == r.total_count:
-                ok_item.setForeground(QColor("#4ADE80"))
-            elif r.ok_count > 0:
-                ok_item.setForeground(QColor("#FBBF24"))
-            else:
-                ok_item.setForeground(QColor("#F87171"))
-            self.table.setItem(row, 1, ok_item)
-            self.table.setItem(row, 2, QTableWidgetItem(f"{r.avg_ms} мс" if r.avg_ms > 0 else "—"))
-            self.table.setItem(row, 3, QTableWidgetItem(r.details))
-        if items:
-            self.table.selectRow(0)
-
-    def _on_step(self, done: int, total: int, res: object) -> None:
-        assert isinstance(res, bk.StrategyBenchResult)
-        self._results.append(res)
-        ranked = bk.rank_strategy_results(self._results)
-        self._render_table(ranked)
-        self.progress.setValue(done)
-        self.lbl_status.setText(f"Проверено {done} из {total}: {res.bat_name}")
-
-    def _on_finished(self, ok: bool, ranked_obj: object, summary: str) -> None:
-        self.btn_start.setEnabled(True)
-        self.btn_stop.setEnabled(False)
-        if not ok:
-            self.lbl_status.setText(summary)
-            QMessageBox.warning(self, "Автоподбор", summary)
-            return
-        ranked = ranked_obj if isinstance(ranked_obj, list) else self._results
-        self._results = ranked
-        self._render_table(ranked)
-        self.lbl_status.setText(summary)
-        self.btn_apply.setEnabled(bool(ranked))
-
-    def _on_apply(self) -> None:
-        row = self.table.currentRow()
-        if row < 0 and self.table.rowCount() > 0:
-            row = 0
-        if row >= 0:
-            self.selected_strategy = self.table.item(row, 0).text()
-            self.accept()
-
-    def _stop_worker_safely(self, timeout_ms: int = 6000) -> None:
-        worker = self._worker
-        if worker is None:
-            return
-        if worker.isRunning():
-            self._cancel_ev.set()
-            try:
-                worker.step_done.disconnect()
-            except Exception:
-                pass
-            try:
-                worker.finished_bench.disconnect()
-            except Exception:
-                pass
-            if not worker.wait(timeout_ms) and worker.isRunning():
-                _detach_running_thread(worker)
-                self._worker = None
-                return
-        self._worker = None
-
-    def reject(self) -> None:
-        self._stop_worker_safely()
-        super().reject()
-
-    def accept(self) -> None:
-        self._stop_worker_safely()
-        super().accept()
-
-    def closeEvent(self, event: QCloseEvent) -> None:
-        self._stop_worker_safely()
-        super().closeEvent(event)
-
-
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -395,7 +81,6 @@ class MainWindow(QMainWindow):
 
         self.cfg: AppConfig = load_config()
         self._workers: list[WorkerThread] = []
-        self._settings_dirty = False
         self._loading_lists = False
         self._pending_hosts_remote = ""
         self._pending_app_release: bk.AppReleaseInfo | None = None
@@ -406,9 +91,13 @@ class MainWindow(QMainWindow):
         self._force_quit = False
         self._quitting = False
         self._proc_metrics = mt.ProcessMetricsCollector()
+        self._proc_metrics_lock = threading.Lock()
         self._tg_tracker = mt.TgTrafficTracker()
         self._metrics_history = mt.MetricsHistory(max_points=30)
         self._pulse_busy = False
+        self._status_poll_busy = False
+        self._tg_poll_busy = False
+        self._refresh_all_busy = False
 
         self.setWindowTitle(f"Zapret Manager v{APP_VERSION}")
         self.setMinimumSize(960, 640)
@@ -426,7 +115,7 @@ class MainWindow(QMainWindow):
 
         self._timer = QTimer(self)
         self._timer.setInterval(8000)
-        self._timer.timeout.connect(self.refresh_status_only)
+        self._timer.timeout.connect(self._on_timer_tick)
         self._timer.start()
 
         self._pulse_timer = QTimer(self)
@@ -682,6 +371,40 @@ class MainWindow(QMainWindow):
             self.edit_help_search.setFocus()
             self.edit_help_search.selectAll()
 
+    def _build_update_banner(
+        self,
+        object_name: str,
+        default_text: str,
+        apply_label: str,
+        apply_cb: Callable[[], None],
+        release_label: str,
+        release_cb: Callable[[], None],
+        apply_tooltip: str = "",
+    ) -> tuple[QFrame, QLabel, QPushButton]:
+        banner = QFrame()
+        banner.setObjectName(object_name)
+        b_lay = QHBoxLayout(banner)
+        b_lay.setContentsMargins(14, 10, 14, 10)
+        b_lay.setSpacing(8)
+        lbl = QLabel(default_text)
+        lbl.setWordWrap(True)
+        lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        btn_apply = QPushButton(apply_label)
+        if apply_tooltip:
+            btn_apply.setToolTip(apply_tooltip)
+        btn_apply.setObjectName("PrimaryBtn")
+        btn_apply.clicked.connect(apply_cb)
+        btn_rel = QPushButton(release_label)
+        btn_rel.clicked.connect(release_cb)
+        btn_hide = QPushButton("Скрыть")
+        btn_hide.clicked.connect(banner.hide)
+        b_lay.addWidget(lbl, 1)
+        b_lay.addWidget(btn_apply)
+        b_lay.addWidget(btn_rel)
+        b_lay.addWidget(btn_hide)
+        banner.hide()
+        return banner, lbl, btn_apply
+
     # ------------------------------------------------------------------ Page 1: Home (Obsidian Bento Dashboard)
     def _build_page_home(self) -> QWidget:
         page = QWidget()
@@ -714,50 +437,26 @@ class MainWindow(QMainWindow):
         lay.addLayout(top_hdr)
 
         # App Self-Update Banner (hidden by default)
-        self.banner_app_update = QFrame()
-        self.banner_app_update.setObjectName("BannerAppUpdate")
-        au_lay = QHBoxLayout(self.banner_app_update)
-        au_lay.setContentsMargins(14, 10, 14, 10)
-        au_lay.setSpacing(8)
-        self.lbl_app_banner_update = QLabel("Доступно обновление ZapretManager")
-        self.lbl_app_banner_update.setWordWrap(True)
-        self.lbl_app_banner_update.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.btn_app_banner_update_now = QPushButton("Обновить")
-        self.btn_app_banner_update_now.setToolTip("Обновить и перезапустить ZapretManager")
-        self.btn_app_banner_update_now.setObjectName("PrimaryBtn")
-        self.btn_app_banner_update_now.clicked.connect(self._on_apply_app_update)
-        btn_app_banner_release = QPushButton("Что нового")
-        btn_app_banner_release.clicked.connect(self._on_open_app_release_page)
-        btn_app_banner_hide = QPushButton("Скрыть")
-        btn_app_banner_hide.clicked.connect(self.banner_app_update.hide)
-        au_lay.addWidget(self.lbl_app_banner_update, 1)
-        au_lay.addWidget(self.btn_app_banner_update_now)
-        au_lay.addWidget(btn_app_banner_release)
-        au_lay.addWidget(btn_app_banner_hide)
-        self.banner_app_update.hide()
+        self.banner_app_update, self.lbl_app_banner_update, self.btn_app_banner_update_now = self._build_update_banner(
+            "BannerAppUpdate",
+            "Доступно обновление ZapretManager",
+            "Обновить",
+            self._on_apply_app_update,
+            "Что нового",
+            self._on_open_app_release_page,
+            apply_tooltip="Обновить и перезапустить ZapretManager",
+        )
         lay.addWidget(self.banner_app_update)
 
         # Zapret core auto-update banner (hidden by default)
-        self.banner_update = QFrame()
-        self.banner_update.setObjectName("BannerInfo")
-        u_lay = QHBoxLayout(self.banner_update)
-        u_lay.setContentsMargins(14, 10, 14, 10)
-        u_lay.setSpacing(8)
-        self.lbl_banner_update = QLabel("Доступно обновление Zapret")
-        self.lbl_banner_update.setWordWrap(True)
-        self.lbl_banner_update.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.btn_banner_update_now = QPushButton("Обновить сейчас")
-        self.btn_banner_update_now.setObjectName("PrimaryBtn")
-        self.btn_banner_update_now.clicked.connect(self._on_apply_zapret_update)
-        btn_banner_release = QPushButton("Страница релиза")
-        btn_banner_release.clicked.connect(self._on_open_release_page)
-        btn_banner_hide = QPushButton("Скрыть")
-        btn_banner_hide.clicked.connect(self.banner_update.hide)
-        u_lay.addWidget(self.lbl_banner_update, 1)
-        u_lay.addWidget(self.btn_banner_update_now)
-        u_lay.addWidget(btn_banner_release)
-        u_lay.addWidget(btn_banner_hide)
-        self.banner_update.hide()
+        self.banner_update, self.lbl_banner_update, self.btn_banner_update_now = self._build_update_banner(
+            "BannerInfo",
+            "Доступно обновление Zapret",
+            "Обновить сейчас",
+            self._on_apply_zapret_update,
+            "Страница релиза",
+            self._on_open_release_page,
+        )
         lay.addWidget(self.banner_update)
 
         # Hero Protection Card
@@ -968,7 +667,6 @@ class MainWindow(QMainWindow):
 
         # Compact Collapsible Log Drawer
         self.log_drawer = CollapsibleLogDrawer()
-        self.log_box = self.log_drawer.log_box
         lay.addWidget(self.log_drawer)
         lay.addStretch(1)
 
@@ -1151,25 +849,14 @@ class MainWindow(QMainWindow):
         lay.addWidget(hdr)
 
         # TG Update Banner
-        self.banner_tg_update = QFrame()
-        self.banner_tg_update.setObjectName("BannerInfo")
-        tgu_lay = QHBoxLayout(self.banner_tg_update)
-        tgu_lay.setContentsMargins(14, 10, 14, 10)
-        tgu_lay.setSpacing(8)
-        self.lbl_tg_banner_update = QLabel("Доступно обновление TG WS Proxy")
-        self.lbl_tg_banner_update.setWordWrap(True)
-        self.btn_tg_banner_update_now = QPushButton("Обновить TG Proxy")
-        self.btn_tg_banner_update_now.setObjectName("PrimaryBtn")
-        self.btn_tg_banner_update_now.clicked.connect(self._on_apply_tg_update)
-        btn_tg_release = QPushButton("Страница релиза")
-        btn_tg_release.clicked.connect(self._on_open_tg_release_page)
-        btn_tg_hide = QPushButton("Скрыть")
-        btn_tg_hide.clicked.connect(self.banner_tg_update.hide)
-        tgu_lay.addWidget(self.lbl_tg_banner_update, 1)
-        tgu_lay.addWidget(self.btn_tg_banner_update_now)
-        tgu_lay.addWidget(btn_tg_release)
-        tgu_lay.addWidget(btn_tg_hide)
-        self.banner_tg_update.hide()
+        self.banner_tg_update, self.lbl_tg_banner_update, self.btn_tg_banner_update_now = self._build_update_banner(
+            "BannerInfo",
+            "Доступно обновление TG WS Proxy",
+            "Обновить TG Proxy",
+            self._on_apply_tg_update,
+            "Страница релиза",
+            self._on_open_tg_release_page,
+        )
         lay.addWidget(self.banner_tg_update)
 
         # Status & Control Card
@@ -1326,8 +1013,7 @@ class MainWindow(QMainWindow):
         adv_grid.setColumnStretch(4, 1)
         adv_lay.addLayout(adv_grid)
 
-        adv_chk = QHBoxLayout()
-        adv_chk.setSpacing(18)
+        adv_chk = FlowLayout(h_spacing=18, v_spacing=8)
         self.chk_tg_h2 = ToggleSwitch("HTTP/2 транспорт медиа (h2)")
         self.chk_tg_h2.setToolTip(self._tooltip_html("tg_proxy_cf"))
         self.chk_tg_verbose = ToggleSwitch("Подробные логи (verbose)")
@@ -1335,7 +1021,6 @@ class MainWindow(QMainWindow):
         adv_chk.addWidget(self.chk_tg_h2)
         adv_chk.addWidget(self.chk_tg_verbose)
         adv_chk.addWidget(self.chk_tg_updates)
-        adv_chk.addStretch()
         adv_lay.addLayout(adv_chk)
 
         dc_hdr = QHBoxLayout()
@@ -1547,15 +1232,15 @@ class MainWindow(QMainWindow):
         self.btn_diag = QPushButton("Запустить диагностику")
         self.btn_diag.setObjectName("PrimaryBtn")
         self.btn_diag.clicked.connect(self._on_run_diagnostics)
-        btn_fix_ts = QPushButton("Включить TCP Timestamps")
-        btn_fix_ts.clicked.connect(self._on_fix_timestamps)
+        self.btn_fix_ts = QPushButton("Включить TCP Timestamps")
+        self.btn_fix_ts.clicked.connect(self._on_fix_timestamps)
         btn_discord_cache = QPushButton("Очистить кэш Discord")
         btn_discord_cache.clicked.connect(self._on_clear_discord)
         btn_copy_report = QPushButton("Скопировать отчёт")
         btn_copy_report.setToolTip(self._tooltip_html("diag_report"))
         btn_copy_report.clicked.connect(self._on_copy_report)
         diag_btns.addWidget(self.btn_diag)
-        diag_btns.addWidget(btn_fix_ts)
+        diag_btns.addWidget(self.btn_fix_ts)
         diag_btns.addWidget(btn_discord_cache)
         diag_btns.addStretch()
         diag_btns.addWidget(btn_copy_report)
@@ -1706,10 +1391,10 @@ class MainWindow(QMainWindow):
         self.btn_qtest = QPushButton("Быстрый тест сайтов")
         self.btn_qtest.setObjectName("PrimaryBtn")
         self.btn_qtest.clicked.connect(self._on_quick_test)
-        btn_ps1 = QPushButton("Полный тест стратегий (PowerShell)")
-        btn_ps1.clicked.connect(self._on_launch_ps1)
+        self.btn_ps1 = QPushButton("Полный тест стратегий (PowerShell)")
+        self.btn_ps1.clicked.connect(self._on_launch_ps1)
         t_btns.addWidget(self.btn_qtest)
-        t_btns.addWidget(btn_ps1)
+        t_btns.addWidget(self.btn_ps1)
         t_btns.addStretch()
         test_card.root.addLayout(t_btns)
         self.test_box = TableWithEmptyState(
@@ -1732,7 +1417,7 @@ class MainWindow(QMainWindow):
             "Проверка новых релизов ZapretManager и Zapret на GitHub, загрузка ipset-all.txt и сверка файла hosts.",
             "updates_hosts",
         )
-        u_row1 = QHBoxLayout()
+        u_row1 = FlowLayout(h_spacing=8, v_spacing=8)
         self.btn_chk_app_ver = QPushButton("Проверить ZapretManager")
         self.btn_chk_app_ver.setIcon(create_nav_icon("download", "#DCE4EE", 15))
         self.btn_chk_app_ver.setIconSize(QSize(15, 15))
@@ -1753,10 +1438,9 @@ class MainWindow(QMainWindow):
         u_row1.addWidget(self.btn_update_app)
         u_row1.addWidget(self.btn_chk_ver)
         u_row1.addWidget(self.btn_update_zapret)
-        u_row1.addStretch()
         upd_card.root.addLayout(u_row1)
 
-        u_row2 = QHBoxLayout()
+        u_row2 = FlowLayout(h_spacing=8, v_spacing=8)
         self.btn_upd_ip = QPushButton("Обновить список IPSet")
         self.btn_upd_ip.clicked.connect(self._on_update_ipset)
         self.btn_chk_hosts = QPushButton("Проверить Hosts")
@@ -1769,7 +1453,6 @@ class MainWindow(QMainWindow):
         u_row2.addWidget(self.btn_upd_ip)
         u_row2.addWidget(self.btn_chk_hosts)
         u_row2.addWidget(self.btn_apply_hosts)
-        u_row2.addStretch()
         upd_card.root.addLayout(u_row2)
 
         self.lbl_upd_result = QLabel("Нажмите любую кнопку для проверки.")
@@ -1874,21 +1557,24 @@ class MainWindow(QMainWindow):
             self._restore_from_tray()
 
     def _restore_from_tray(self) -> None:
-        self.setWindowState(
-            (self.windowState() & ~Qt.WindowState.WindowMinimized) | Qt.WindowState.WindowActive
-        )
-        self.show()
-        self.showNormal()
+        was_max = bool(self.windowState() & Qt.WindowState.WindowMaximized)
+        new_state = (self.windowState() & ~Qt.WindowState.WindowMinimized) | Qt.WindowState.WindowActive
+        self.setWindowState(new_state)
+        if was_max:
+            self.showMaximized()
+        else:
+            self.showNormal()
         self.raise_()
         self.activateWindow()
         try:
             import ctypes
 
             hwnd = int(self.winId())
-            ctypes.windll.user32.ShowWindow(hwnd, 9)
+            ctypes.windll.user32.ShowWindow(hwnd, 3 if was_max else 9)
             ctypes.windll.user32.SetForegroundWindow(hwnd)
         except Exception:
             pass
+        self.refresh_status_only()
 
     def _quit_app(self) -> None:
         if self._quitting:
@@ -1949,42 +1635,65 @@ class MainWindow(QMainWindow):
         on_done: Callable[[Any], None],
         *args: Any,
         busy_btn: QPushButton | None = None,
+        busy_btns: list[QPushButton] | None = None,
         busy_text: str | None = None,
+        on_finally: Callable[[], None] | None = None,
     ) -> None:
         worker = WorkerThread(fn, *args)
         self._workers.append(worker)
         if hasattr(self, "busy_bar"):
             self.busy_bar.show()
 
-        orig_text = ""
-        restored = False
+        tracked_btns: list[QPushButton] = []
         if busy_btn is not None:
-            orig_text = busy_btn.text()
-            busy_btn.setEnabled(False)
+            tracked_btns.append(busy_btn)
+        if busy_btns:
+            for b in busy_btns:
+                if b is not None and b not in tracked_btns:
+                    tracked_btns.append(b)
+
+        orig_texts: dict[QPushButton, str] = {}
+        restored = False
+        finalized = False
+        for b in tracked_btns:
+            orig_texts[b] = b.text()
+            b.setEnabled(False)
             if busy_text:
-                busy_btn.setText(busy_text)
+                b.setText(busy_text)
 
         def _restore_btn() -> None:
             nonlocal restored
             if restored:
                 return
             restored = True
-            if busy_btn is not None:
-                if busy_text:
-                    busy_btn.setText(orig_text)
-                busy_btn.setEnabled(True)
+            for b, txt in orig_texts.items():
+                b.setText(txt)
+                b.setEnabled(True)
+
+        def _finish_finally() -> None:
+            nonlocal finalized
+            if finalized:
+                return
+            finalized = True
+            if on_finally is not None:
+                on_finally()
 
         def _on_ok(res: Any) -> None:
             _restore_btn()
-            on_done(res)
+            try:
+                on_done(res)
+            finally:
+                _finish_finally()
 
         def _on_err(err: str) -> None:
             _restore_btn()
+            _finish_finally()
             self.log(f"Ошибка: {err}")
             self.show_toast(f"Ошибка: {err}", "error", 4500)
 
         def _cleanup() -> None:
             _restore_btn()
+            _finish_finally()
             if worker in self._workers:
                 self._workers.remove(worker)
             if hasattr(self, "busy_bar") and not self._workers:
@@ -2101,12 +1810,50 @@ class MainWindow(QMainWindow):
         self.refresh_all()
 
     # ------------------------------------------------------------------ Refresh
+    def _on_timer_tick(self) -> None:
+        if not self.isVisible():
+            return
+        self.refresh_status_only()
+
+    def _collect_status_snapshot(self, zdir: str, tg_exe: str) -> dict[str, Any]:
+        with self._proc_metrics_lock:
+            pm = self._proc_metrics.collect()
+        return {
+            "zdir": zdir,
+            "st": bk.get_status(zdir),
+            "gf": bk.get_game_filter(zdir),
+            "yt": bk.get_youtube_ws(zdir),
+            "ip_info": bk.get_ipset_info(zdir),
+            "pm": pm,
+            "tst": tg.get_tg_status(tg_exe),
+            "tg_stats": tg.parse_stats_fields(),
+        }
+
     def refresh_status_only(self) -> None:
-        zdir = self.cfg.zapret_dir
-        st = bk.get_status(zdir)
-        gf = bk.get_game_filter(zdir)
-        yt = bk.get_youtube_ws(zdir)
-        ip_mode, ip_lines, _ = bk.get_ipset_info(zdir)
+        if self._status_poll_busy:
+            return
+        self._status_poll_busy = True
+
+        def _clear() -> None:
+            self._status_poll_busy = False
+
+        self._run_async(
+            self._collect_status_snapshot,
+            self._apply_status_snapshot,
+            self.cfg.zapret_dir,
+            self.cfg.tg_proxy_exe,
+            on_finally=_clear,
+        )
+
+    def _apply_status_snapshot(self, snap: dict[str, Any]) -> None:
+        zdir: str = snap["zdir"]
+        st: bk.ZapretStatus = snap["st"]
+        gf: bk.GameFilterConfig = snap["gf"]
+        yt: str = snap["yt"]
+        ip_mode, ip_lines, _ = snap["ip_info"]
+        pm: dict[str, mt.ProcessMetrics] = snap["pm"]
+        tst: tg.TgProxyStatus = snap["tst"]
+        tg_stats: dict[str, str] = snap["tg_stats"]
 
         self.sb_subtitle.setText(f"v{APP_VERSION} • Zapret v{st.local_version}")
         bundled = get_bundled_zapret_dir()
@@ -2244,11 +1991,10 @@ class MainWindow(QMainWindow):
             self.sb_admin_pill.hide()
             self.btn_elevate.show()
 
-        self._refresh_process_metrics_ui()
-        self._refresh_tg_status_only()
+        self._apply_process_metrics_ui(pm)
+        self._apply_tg_status_ui(tst, tg_stats)
 
-    def _refresh_process_metrics_ui(self) -> None:
-        pm = self._proc_metrics.collect()
+    def _apply_process_metrics_ui(self, pm: dict[str, mt.ProcessMetrics]) -> None:
         zm = pm.get("zapret", mt.ProcessMetrics())
         tm = pm.get("tg", mt.ProcessMetrics())
 
@@ -2286,21 +2032,6 @@ class MainWindow(QMainWindow):
         else:
             self.lbl_diag_tg_res.setText("TgWsProxy: не запущен")
 
-    def _refresh_strategy_history_table(self) -> None:
-        entries = mt.load_strategy_history()
-        summary = mt.summarize_strategy_history(entries)
-        self.strat_hist_table.setRowCount(len(summary))
-        for row, item in enumerate(summary):
-            self.strat_hist_table.setItem(row, 0, QTableWidgetItem(item["bat_name"]))
-            pct = item["avg_ok_pct"]
-            ok_item = QTableWidgetItem(f"{pct}%")
-            ok_item.setForeground(QColor("#4ADE80" if pct >= 90 else ("#FBBF24" if pct >= 50 else "#F87171")))
-            self.strat_hist_table.setItem(row, 1, ok_item)
-            self.strat_hist_table.setItem(row, 2, QTableWidgetItem(f"{item['avg_ms']} мс" if item["avg_ms"] > 0 else "—"))
-            self.strat_hist_table.setItem(row, 3, QTableWidgetItem(f"{item['best_ms']} мс" if item["best_ms"] > 0 else "—"))
-            self.strat_hist_table.setItem(row, 4, QTableWidgetItem(str(item["runs"])))
-        self.strat_hist_box.set_empty(len(summary) == 0)
-
     def _on_clear_strategy_history(self) -> None:
         mt.clear_strategy_history()
         self._refresh_strategy_history_table()
@@ -2331,7 +2062,6 @@ class MainWindow(QMainWindow):
         self._pulse_busy = True
 
         def _done(samples: dict[str, mt.ServicePulseSample]) -> None:
-            self._pulse_busy = False
             yt = samples.get("youtube")
             dc = samples.get("discord")
             cf = samples.get("cloudflare")
@@ -2384,10 +2114,25 @@ class MainWindow(QMainWindow):
             _done,
             busy_btn=self.btn_diag_pulse if manual else None,
             busy_text="Замер...",
+            on_finally=lambda: setattr(self, "_pulse_busy", False),
         )
 
     def _refresh_tg_status_only(self) -> None:
-        tst = tg.get_tg_status(self.cfg.tg_proxy_exe)
+        if self._tg_poll_busy:
+            return
+        self._tg_poll_busy = True
+
+        def _collect(tg_exe: str) -> tuple[tg.TgProxyStatus, dict[str, str]]:
+            return tg.get_tg_status(tg_exe), tg.parse_stats_fields()
+
+        self._run_async(
+            _collect,
+            lambda res: self._apply_tg_status_ui(res[0], res[1]),
+            self.cfg.tg_proxy_exe,
+            on_finally=lambda: setattr(self, "_tg_poll_busy", False),
+        )
+
+    def _apply_tg_status_ui(self, tst: tg.TgProxyStatus, stats: dict[str, str]) -> None:
         if tst.exe_path and tst.exe_path != self.cfg.tg_proxy_exe:
             self.cfg.tg_proxy_exe = tst.exe_path
             save_config(self.cfg)
@@ -2422,7 +2167,6 @@ class MainWindow(QMainWindow):
         self.lbl_tg_ver.setText(f"v{tst.local_version}" if tst.local_version != "?" else "не определена")
         self.home_tg_addr.setText(f"{tst.host}:{tst.port}")
 
-        stats = tg.parse_stats_fields()
         if stats:
             self.tile_tg_active.set_value(stats["active"], "#10B981" if tst.running else None)
             self.tile_tg_total.set_value(stats["total"])
@@ -2491,18 +2235,34 @@ class MainWindow(QMainWindow):
         else:
             self.lbl_tg_exe.setText("Не найден — нажмите «Выбрать exe...»")
 
-    def _refresh_tg_log(self) -> None:
-        self.tg_log_box.setPlainText(tg.read_tg_log_tail(80))
-
     def _refresh_tg_tab(self) -> None:
-        self._refresh_tg_status_only()
-        tcfg = tg.load_tg_config()
+        def _collect(tg_exe: str) -> dict[str, Any]:
+            autostart_reg, _ = tg.get_tg_autostart()
+            return {
+                "tst": tg.get_tg_status(tg_exe),
+                "stats": tg.parse_stats_fields(),
+                "tcfg": tg.load_tg_config(),
+                "autostart_reg": autostart_reg,
+                "log_tail": tg.read_tg_log_tail(80),
+            }
+
+        def _done(data: dict[str, Any]) -> None:
+            self._apply_tg_status_ui(data["tst"], data["stats"])
+            self._apply_tg_form_data(data["tcfg"], data["autostart_reg"], data["log_tail"])
+
+        self._run_async(_collect, _done, self.cfg.tg_proxy_exe)
+
+    def _apply_tg_form_data(
+        self,
+        tcfg: dict[str, Any],
+        autostart_reg: bool,
+        log_tail: str,
+    ) -> None:
         self.edit_tg_host.setText(str(tcfg.get("host", "127.0.0.1")))
         self.edit_tg_port.setText(str(tcfg.get("port", 1443)))
         self.edit_tg_secret.setText(str(tcfg.get("secret", "")))
         self.edit_tg_buf.setText(str(tcfg.get("buf_kb", 256)))
         self.edit_tg_pool.setText(str(tcfg.get("pool_size", 4)))
-        autostart_reg, _ = tg.get_tg_autostart()
         self.chk_tg_autostart.setChecked(autostart_reg or bool(tcfg.get("autostart", False)))
         self.chk_tg_cfproxy.setChecked(bool(tcfg.get("cfproxy", True)))
         self.chk_tg_h2.setChecked(bool(tcfg.get("h2", True)))
@@ -2514,70 +2274,115 @@ class MainWindow(QMainWindow):
         self.edit_tg_cf_user.setText(", ".join(str(x) for x in tcfg.get("cfproxy_user_domain", [])))
         self.chk_tg_cf_worker.setChecked(bool(tcfg.get("cfproxy_worker_enabled", False)))
         self.edit_tg_cf_worker.setText(", ".join(str(x) for x in tcfg.get("cfproxy_worker_domain", [])))
-        self._refresh_tg_log()
+        self.tg_log_box.setPlainText(log_tail)
 
     def refresh_all(self) -> None:
-        zdir = self.cfg.zapret_dir
-        repaired, rep_msg = bk.repair_broken_service_file_acls(zdir)
-        if repaired and rep_msg:
-            self.log(f"Автовосстановление прав NTFS: {rep_msg}")
-        self.refresh_status_only()
+        if self._refresh_all_busy:
+            return
+        self._refresh_all_busy = True
+        list_names = list(self.list_editors.keys())
 
-        # Strategies combo
-        st = bk.get_status(zdir)
-        strategies = bk.list_strategies(zdir)
-        cur_sel = self.combo_strategy.currentText()
-        self.combo_strategy.clear()
-        self.combo_strategy.addItems(strategies)
-        target_bat = (
-            f"{st.active_strategy}.bat"
-            if st.active_strategy
-            else (cur_sel if cur_sel in strategies else bk.pick_default_strategy(strategies))
+        def _collect(zdir: str, tg_exe: str) -> dict[str, Any]:
+            repaired, rep_msg = bk.repair_broken_service_file_acls(zdir)
+            snap = self._collect_status_snapshot(zdir, tg_exe)
+            autostart_reg, _ = tg.get_tg_autostart()
+            return {
+                "repaired": repaired,
+                "rep_msg": rep_msg,
+                "snap": snap,
+                "strategies": bk.list_strategies(zdir),
+                "fakes": bk.get_active_fakes(zdir),
+                "chk_upd": bk.get_check_updates(zdir),
+                "lists": {fn: bk.read_list_file(zdir, fn) for fn in list_names},
+                "tcfg": tg.load_tg_config(),
+                "autostart_reg": autostart_reg,
+                "tg_log": tg.read_tg_log_tail(80),
+                "hist_entries": mt.load_strategy_history(),
+            }
+
+        def _done(data: dict[str, Any]) -> None:
+            if data["repaired"] and data["rep_msg"]:
+                self.log(f"Автовосстановление прав NTFS: {data['rep_msg']}")
+            snap = data["snap"]
+            self._apply_status_snapshot(snap)
+
+            st: bk.ZapretStatus = snap["st"]
+            strategies: list[str] = data["strategies"]
+            cur_sel = self.combo_strategy.currentText()
+            self.combo_strategy.clear()
+            self.combo_strategy.addItems(strategies)
+            target_bat = (
+                f"{st.active_strategy}.bat"
+                if st.active_strategy
+                else (cur_sel if cur_sel in strategies else bk.pick_default_strategy(strategies))
+            )
+            if target_bat in strategies:
+                self.combo_strategy.setCurrentText(target_bat)
+
+            # Settings 2.0
+            yt_mode: str = snap["yt"]
+            self.pill_ytws.set_state(yt_mode, "ok" if yt_mode != "disabled" else "muted")
+            self.yt_tiles.set_value(yt_mode)
+
+            ip_mode, ip_lines, _ = snap["ip_info"]
+            self.pill_ipset.set_state(f"{ip_mode} ({ip_lines})", "info")
+            self.ip_tiles.set_value(ip_mode)
+
+            gf: bk.GameFilterConfig = snap["gf"]
+            self.pill_gf.set_state(gf.mode, "ok" if gf.mode != "disabled" else "muted")
+            self.gf_tiles.set_value(gf.mode)
+            self.edit_gf_tcp.setText(gf.tcp_range)
+            self.edit_gf_udp.setText(gf.udp_range)
+            self._update_game_filter_inputs_state()
+
+            fakes: bk.ActiveFakesInfo = data["fakes"]
+            self.combo_fake_discord.clear()
+            self.combo_fake_game.clear()
+            self.combo_fake_discord.addItems(fakes.available_fakes)
+            self.combo_fake_game.addItems(fakes.available_fakes)
+            if fakes.current_discord in fakes.available_fakes:
+                self.combo_fake_discord.setCurrentText(fakes.current_discord)
+            if fakes.current_game in fakes.available_fakes:
+                self.combo_fake_game.setCurrentText(fakes.current_game)
+
+            self.chk_auto_updates.setChecked(self.cfg.auto_check_updates and bool(data["chk_upd"]))
+
+            # Lists
+            self._loading_lists = True
+            try:
+                for fname, ed in self.list_editors.items():
+                    ed.setPlainText(data["lists"].get(fname, ""))
+                    self._set_list_dirty(fname, False)
+            finally:
+                self._loading_lists = False
+
+            self._apply_tg_form_data(data["tcfg"], data["autostart_reg"], data["tg_log"])
+            self._render_strategy_history(data["hist_entries"])
+
+        self._run_async(
+            _collect,
+            _done,
+            self.cfg.zapret_dir,
+            self.cfg.tg_proxy_exe,
+            on_finally=lambda: setattr(self, "_refresh_all_busy", False),
         )
-        if target_bat in strategies:
-            self.combo_strategy.setCurrentText(target_bat)
 
-        # Settings 2.0
-        yt_mode = bk.get_youtube_ws(zdir)
-        self.pill_ytws.set_state(yt_mode, "ok" if yt_mode != "disabled" else "muted")
-        self.yt_tiles.set_value(yt_mode)
+    def _render_strategy_history(self, entries: list[dict[str, Any]]) -> None:
+        summary = mt.summarize_strategy_history(entries)
+        self.strat_hist_table.setRowCount(len(summary))
+        for row, item in enumerate(summary):
+            self.strat_hist_table.setItem(row, 0, QTableWidgetItem(item["bat_name"]))
+            pct = item["avg_ok_pct"]
+            ok_item = QTableWidgetItem(f"{pct}%")
+            ok_item.setForeground(QColor("#4ADE80" if pct >= 90 else ("#FBBF24" if pct >= 50 else "#F87171")))
+            self.strat_hist_table.setItem(row, 1, ok_item)
+            self.strat_hist_table.setItem(row, 2, QTableWidgetItem(f"{item['avg_ms']} мс" if item["avg_ms"] > 0 else "—"))
+            self.strat_hist_table.setItem(row, 3, QTableWidgetItem(f"{item['best_ms']} мс" if item["best_ms"] > 0 else "—"))
+            self.strat_hist_table.setItem(row, 4, QTableWidgetItem(str(item["runs"])))
+        self.strat_hist_box.set_empty(len(summary) == 0)
 
-        ip_mode, ip_lines, _ = bk.get_ipset_info(zdir)
-        self.pill_ipset.set_state(f"{ip_mode} ({ip_lines})", "info")
-        self.ip_tiles.set_value(ip_mode)
-
-        gf = bk.get_game_filter(zdir)
-        self.pill_gf.set_state(gf.mode, "ok" if gf.mode != "disabled" else "muted")
-        self.gf_tiles.set_value(gf.mode)
-        self.edit_gf_tcp.setText(gf.tcp_range)
-        self.edit_gf_udp.setText(gf.udp_range)
-        self._update_game_filter_inputs_state()
-
-        fakes = bk.get_active_fakes(zdir)
-        self.combo_fake_discord.clear()
-        self.combo_fake_game.clear()
-        self.combo_fake_discord.addItems(fakes.available_fakes)
-        self.combo_fake_game.addItems(fakes.available_fakes)
-        if fakes.current_discord in fakes.available_fakes:
-            self.combo_fake_discord.setCurrentText(fakes.current_discord)
-        if fakes.current_game in fakes.available_fakes:
-            self.combo_fake_game.setCurrentText(fakes.current_game)
-
-        self.chk_auto_updates.setChecked(
-            self.cfg.auto_check_updates and bk.get_check_updates(zdir)
-        )
-
-        # Lists
-        self._loading_lists = True
-        try:
-            for fname, ed in self.list_editors.items():
-                ed.setPlainText(bk.read_list_file(zdir, fname))
-                self._set_list_dirty(fname, False)
-        finally:
-            self._loading_lists = False
-
-        self._refresh_tg_tab()
-        self._refresh_strategy_history_table()
+    def _refresh_strategy_history_table(self) -> None:
+        self._render_strategy_history(mt.load_strategy_history())
 
     # ------------------------------------------------------------------ Service Actions
     def _on_hero_orb_clicked(self) -> None:
@@ -2640,6 +2445,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Стратегия", "Не найдено ни одного .bat-файла стратегии.")
             return
 
+        copy_first = False
         risky, reason = is_path_risky_for_service(self.cfg.zapret_dir)
         if risky:
             ans = QMessageBox.question(
@@ -2656,35 +2462,42 @@ class MainWindow(QMainWindow):
             )
             if ans == QMessageBox.StandardButton.Cancel:
                 return
-            if ans == QMessageBox.StandardButton.Yes:
-                ok_copy, safe_path, copy_msg = bk.copy_zapret_to_safe_dir(self.cfg.zapret_dir)
-                self.log(copy_msg)
-                if not ok_copy:
-                    QMessageBox.warning(self, "Ошибка копирования", copy_msg)
-                    return
-                self.cfg.zapret_dir = safe_path
-                save_config(self.cfg)
-                self.refresh_all()
-                self.combo_strategy.setCurrentText(bat_name)
+            copy_first = ans == QMessageBox.StandardButton.Yes
 
         self.log(f"Установка службы со стратегией {bat_name}...")
 
-        def _done(res: tuple[bool, str]) -> None:
-            ok, msg = res
+        def _task(zdir_src: str) -> tuple[bool, str, str, str]:
+            zdir_use = zdir_src
+            copy_log = ""
+            if copy_first:
+                ok_copy, safe_path, copy_msg = bk.copy_zapret_to_safe_dir(zdir_src)
+                copy_log = copy_msg
+                if not ok_copy:
+                    return False, copy_msg, zdir_src, copy_log
+                zdir_use = safe_path
+            ok_inst, msg_inst = bk.install_service(zdir_use, bat_name)
+            return ok_inst, msg_inst, zdir_use, copy_log
+
+        def _done(res: tuple[bool, str, str, str]) -> None:
+            ok, msg, final_zdir, copy_log = res
+            if copy_log:
+                self.log(copy_log)
+            if final_zdir != self.cfg.zapret_dir:
+                self.cfg.zapret_dir = final_zdir
+                save_config(self.cfg)
             self.log(msg)
             if ok:
-                self._settings_dirty = False
                 self.banner_reinstall.hide()
                 self.show_toast("Служба zapret установлена и запущена.", "ok")
+                self.refresh_all()
             else:
                 QMessageBox.warning(self, "Установка службы", msg)
-            self.refresh_status_only()
+                self.refresh_status_only()
 
         self._run_async(
-            bk.install_service,
+            _task,
             _done,
             self.cfg.zapret_dir,
-            bat_name,
             busy_btn=self.btn_install,
             busy_text="Установка...",
         )
@@ -2781,7 +2594,6 @@ class MainWindow(QMainWindow):
         ok, msg = bk.set_youtube_ws(self.cfg.zapret_dir, mode)
         self.log(msg)
         if ok:
-            self._settings_dirty = True
             self.banner_reinstall.show()
             self.refresh_status_only()
             self.pill_ytws.set_state(mode, "ok" if mode != "disabled" else "muted")
@@ -2809,7 +2621,6 @@ class MainWindow(QMainWindow):
         if not ok:
             QMessageBox.warning(self, "Game Filter", msg)
             return
-        self._settings_dirty = True
         self.banner_reinstall.show()
         self.refresh_status_only()
         self.pill_gf.set_state(mode, "ok" if mode != "disabled" else "muted")
@@ -2856,17 +2667,19 @@ class MainWindow(QMainWindow):
         ed = self.list_editors[filename]
         ok, msg = bk.write_list_file(self.cfg.zapret_dir, filename, ed.toPlainText())
         self.log(msg)
+        if not ok:
+            QMessageBox.warning(self, "Сохранение списка", msg)
+            return
         self._loading_lists = True
         try:
             ed.setPlainText(bk.read_list_file(self.cfg.zapret_dir, filename))
             self._set_list_dirty(filename, False)
         finally:
             self._loading_lists = False
-        if ok:
-            if and_restart:
-                self._on_restart_service()
-            else:
-                self.show_toast(f"Файл {filename} сохранён.", "ok")
+        if and_restart:
+            self._on_restart_service()
+        else:
+            self.show_toast(f"Файл {filename} сохранён.", "ok")
 
     def _on_scan_browsers(self) -> None:
         self.log("Сканирование истории браузеров...")
@@ -2957,10 +2770,19 @@ class MainWindow(QMainWindow):
     def _on_fix_timestamps(self) -> None:
         if not self._ensure_admin_ui():
             return
-        ok, msg = bk.enable_tcp_timestamps()
-        self.log(msg)
-        self.show_toast(msg, "ok" if ok else "warn")
-        self._on_run_diagnostics()
+
+        def _done(res: tuple[bool, str]) -> None:
+            ok, msg = res
+            self.log(msg)
+            self.show_toast(msg, "ok" if ok else "warn")
+            self._on_run_diagnostics()
+
+        self._run_async(
+            bk.enable_tcp_timestamps,
+            _done,
+            busy_btn=self.btn_fix_ts,
+            busy_text="Применение...",
+        )
 
     def _on_fix_conflicts(self) -> None:
         if not self._ensure_admin_ui():
@@ -2968,18 +2790,44 @@ class MainWindow(QMainWindow):
         names = getattr(self, "_found_conflicts", [])
         if not names:
             return
-        ok, msg = bk.remove_conflicting_services(names)
-        self.log(msg)
-        self.show_toast(msg, "ok" if ok else "warn")
-        self._on_run_diagnostics()
+
+        def _done(res: tuple[bool, str]) -> None:
+            ok, msg = res
+            self.log(msg)
+            self.show_toast(msg, "ok" if ok else "warn")
+            self._on_run_diagnostics()
+
+        self._run_async(
+            bk.remove_conflicting_services,
+            _done,
+            names,
+            busy_btn=self.btn_fix_conflicts,
+            busy_text="Удаление...",
+        )
 
     def _on_fix_acl(self) -> None:
         if not self._ensure_admin_ui():
             return
-        ok, msg = bk.harden_service_directory_acl(self.cfg.zapret_dir, whole_dir=False)
-        self.log(msg)
-        self.show_toast(msg, "ok" if ok else "warn")
-        self._on_run_diagnostics()
+
+        def _task(zdir: str) -> tuple[bool, str]:
+            _, img_path = bk.get_service_registry_info()
+            svc_dir = bk._extract_service_zapret_dir(img_path)
+            target_dir = svc_dir if (svc_dir and bk._is_system_service_dir(svc_dir)) else zdir
+            return bk.harden_service_directory_acl(target_dir, whole_dir=True)
+
+        def _done(res: tuple[bool, str]) -> None:
+            ok, msg = res
+            self.log(msg)
+            self.show_toast(msg, "ok" if ok else "warn")
+            self._on_run_diagnostics()
+
+        self._run_async(
+            _task,
+            _done,
+            self.cfg.zapret_dir,
+            busy_btn=self.btn_fix_acl,
+            busy_text="Защита ACL...",
+        )
 
     def _on_clear_discord(self) -> None:
         ans = QMessageBox.question(
@@ -3031,10 +2879,19 @@ class MainWindow(QMainWindow):
         )
 
     def _on_launch_ps1(self) -> None:
-        ok, msg = bk.launch_ps1_tests(self.cfg.zapret_dir)
-        self.log(msg)
-        if not ok:
-            QMessageBox.warning(self, "PowerShell тест", msg)
+        def _done(res: tuple[bool, str]) -> None:
+            ok, msg = res
+            self.log(msg)
+            if not ok:
+                QMessageBox.warning(self, "PowerShell тест", msg)
+
+        self._run_async(
+            bk.launch_ps1_tests,
+            _done,
+            self.cfg.zapret_dir,
+            busy_btn=self.btn_ps1,
+            busy_text="Запуск...",
+        )
 
     def _apply_app_release_info(self, rel: bk.AppReleaseInfo, silent: bool) -> None:
         if rel.error:
@@ -3109,16 +2966,11 @@ class MainWindow(QMainWindow):
         if ans != QMessageBox.StandardButton.Yes:
             return
 
-        orig_upd_btn_text = self.btn_update_app.text()
-        self.btn_update_app.setText("Скачивание...")
-        self.btn_update_app.setEnabled(False)
         self.lbl_upd_result.setText(f"Скачивание ZapretManager v{rel.remote_version}...")
         self.log(f"Запуск автообновления ZapretManager до v{rel.remote_version}...")
 
         def _done(res: tuple[bool, bool, str]) -> None:
             ok, should_quit, msg = res
-            self.btn_update_app.setText(orig_upd_btn_text)
-            self.btn_update_app.setEnabled(True)
             self.lbl_upd_result.setText(msg)
             self.log(msg)
             if ok and should_quit:
@@ -3132,6 +2984,7 @@ class MainWindow(QMainWindow):
             _done,
             rel,
             busy_btn=self.btn_app_banner_update_now,
+            busy_btns=[self.btn_update_app],
             busy_text="Скачивание...",
         )
 
@@ -3214,16 +3067,11 @@ class MainWindow(QMainWindow):
         if ans != QMessageBox.StandardButton.Yes:
             return
 
-        orig_zap_btn_text = self.btn_update_zapret.text()
-        self.btn_update_zapret.setText("Обновление...")
-        self.btn_update_zapret.setEnabled(False)
         self.lbl_upd_result.setText(f"Скачивание и установка Zapret {rel.remote_version}...")
         self.log(f"Запуск автообновления Zapret до {rel.remote_version}...")
 
         def _done(res: tuple[bool, str]) -> None:
             ok, msg = res
-            self.btn_update_zapret.setText(orig_zap_btn_text)
-            self.btn_update_zapret.setEnabled(True)
             self.lbl_upd_result.setText(msg)
             self.log(msg)
             if ok:
@@ -3242,6 +3090,7 @@ class MainWindow(QMainWindow):
             self.cfg.zapret_dir,
             rel,
             busy_btn=self.btn_banner_update_now,
+            busy_btns=[self.btn_update_zapret],
             busy_text="Обновление...",
         )
 
@@ -3530,14 +3379,25 @@ class MainWindow(QMainWindow):
     def _on_apply_hosts(self) -> None:
         if not self._ensure_admin_ui() or not self._pending_hosts_remote:
             return
-        ok, msg = bk.apply_hosts_missing_lines(self._pending_hosts_remote)
-        self.lbl_upd_result.setText(msg)
-        self.log(msg)
-        if ok:
-            self.btn_apply_hosts.hide()
-            self.show_toast(msg, "ok")
-        else:
-            QMessageBox.warning(self, "Hosts", msg)
+        self.lbl_upd_result.setText("Обновление системного файла hosts...")
+
+        def _done(res: tuple[bool, str]) -> None:
+            ok, msg = res
+            self.lbl_upd_result.setText(msg)
+            self.log(msg)
+            if ok:
+                self.btn_apply_hosts.hide()
+                self.show_toast(msg, "ok")
+            else:
+                QMessageBox.warning(self, "Hosts", msg)
+
+        self._run_async(
+            bk.apply_hosts_missing_lines,
+            _done,
+            self._pending_hosts_remote,
+            busy_btn=self.btn_apply_hosts,
+            busy_text="Применение...",
+        )
 
     def _on_enable_doh(self) -> None:
         if not self._ensure_admin_ui():
