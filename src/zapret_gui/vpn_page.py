@@ -980,7 +980,7 @@ class VpnPage(QWidget):
         elif "[interface]" in raw.lower():
             if re.search(r"(?im)^\s*(PreUp|PostUp|PreDown|PostDown)\s*=", raw):
                 raise ValueError("Команды в конфиге туннеля не поддерживаются")
-            if re.search(r"(?im)^\s*(Jc|Jmin|S[1-4]|H[1-4]|I[1-5])\s*=", raw):
+            if re.search(r"(?im)^\s*(Jc|Jmin|S[1-4]|H[1-4]|I[1-5]|HeaderProtectionKey|ContentPaddingAddition|RandomTrailers|DisableCookies|RekeyAfterTime|RekeyTimeout|RejectAfterTime|KeepaliveTimeout|MaxHandshakeAttempts)\s*=", raw):
                 target = DATA / ("sm" + uuid4().hex[:12] + ".conf")
                 target.write_text(raw, "utf-8")
                 p = dict(name=path.stem, kind="awg", path=str(target))

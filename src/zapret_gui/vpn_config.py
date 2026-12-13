@@ -76,6 +76,34 @@ def wireguard(text):
         raw_val = (interface.get(key) or "").strip()
         if raw_val:
             node[key] = raw_val
+    for conf_key, json_key in (
+        ("ContentPaddingAddition", "content_padding_addition"),
+        ("RekeyAfterTime", "rekey_after_time"),
+        ("RekeyTimeout", "rekey_timeout"),
+        ("RejectAfterTime", "reject_after_time"),
+        ("KeepaliveTimeout", "keepalive_timeout"),
+        ("MaxHandshakeAttempts", "max_handshake_attempts"),
+    ):
+        raw_val = (interface.get(conf_key) or "").strip()
+        if raw_val:
+            node[json_key] = int(raw_val) if raw_val.isdigit() else raw_val
+    hpk_raw = (interface.get("HeaderProtectionKey") or "").strip()
+    if hpk_raw:
+        try:
+            hpk_bytes = base64.b64decode(hpk_raw, validate=True)
+        except Exception:
+            hpk_bytes = b""
+        if not (hpk_bytes and all(b == 0 for b in hpk_bytes)):
+            node["header_protection_key"] = hpk_raw
+    for conf_key, json_key in (("RandomTrailers", "random_trailers"), ("DisableCookies", "disable_cookies")):
+        raw_val = (interface.get(conf_key) or "").strip().lower()
+        if raw_val:
+            if raw_val in ("on", "true", "1", "yes"):
+                node[json_key] = True
+            elif raw_val in ("off", "false", "0", "no"):
+                node[json_key] = False
+            else:
+                raise ValueError(f"Некорректное значение {conf_key}: {raw_val}")
     return node
 
 

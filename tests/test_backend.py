@@ -390,7 +390,7 @@ class TestBackend(unittest.TestCase):
                 self.assertEqual(Path(cfg_mod.detect_tg_proxy_exe()).resolve(), bundled_exe.resolve())
 
     def test_v120_benchmark_helpers_and_sanitized_report(self) -> None:
-        self.assertEqual(APP_VERSION, "3.1.0")
+        self.assertEqual(APP_VERSION, "3.1.1")
 
         quick = bk.select_benchmark_strategies(ZDIR, full=False)
         full = bk.select_benchmark_strategies(ZDIR, full=True)
@@ -1777,7 +1777,16 @@ class TestBackend(unittest.TestCase):
             "H2 = 1002-1099\n"
             "H3 = 2003\n"
             "H4 = 2004\n"
-            "I1 = <b 0x1234>\n\n"
+            "I1 = <b 0x1234>\n"
+            "HeaderProtectionKey = AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=\n"
+            "ContentPaddingAddition = 50-200\n"
+            "RekeyAfterTime = 120\n"
+            "RekeyTimeout = 5\n"
+            "RejectAfterTime = 180\n"
+            "KeepaliveTimeout = 25\n"
+            "MaxHandshakeAttempts = 5\n"
+            "RandomTrailers = on\n"
+            "DisableCookies = off\n\n"
             "[Peer]\n"
             "PublicKey = PUB\n"
             "Endpoint = 203.0.113.20:51820\n"
@@ -1792,6 +1801,23 @@ class TestBackend(unittest.TestCase):
         self.assertEqual(awg_node["h1"], 1001)
         self.assertEqual(awg_node["h2"], "1002-1099")
         self.assertEqual(awg_node["i1"], "<b 0x1234>")
+        self.assertEqual(awg_node["header_protection_key"], "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=")
+        self.assertEqual(awg_node["content_padding_addition"], "50-200")
+        self.assertEqual(awg_node["rekey_after_time"], 120)
+        self.assertEqual(awg_node["rekey_timeout"], 5)
+        self.assertEqual(awg_node["reject_after_time"], 180)
+        self.assertEqual(awg_node["keepalive_timeout"], 25)
+        self.assertEqual(awg_node["max_handshake_attempts"], 5)
+        self.assertIs(awg_node["random_trailers"], True)
+        self.assertIs(awg_node["disable_cookies"], False)
+
+        zero_hpk_node = vc_mod.amneziawg(
+            awg_raw.replace(
+                "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            )
+        )
+        self.assertNotIn("header_protection_key", zero_hpk_node)
 
         awg_cfg = vc_mod.config(
             {"name": "MyAWG", "kind": "awg", "node": awg_node},
