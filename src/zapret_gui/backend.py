@@ -1933,7 +1933,7 @@ def run_diagnostics(zdir: str) -> list[DiagnosticItem]:
         )
     )
 
-    # 10. WinDivert orphan & Conflicting bypasses
+    # 10. WinDivert orphan, health & Conflicting bypasses
     winws_running = len(get_winws_pids()) > 0
     wd_state = query_service_state("WinDivert")
     orphan = (not winws_running) and wd_state in ("RUNNING", "STOP_PENDING")
@@ -1950,6 +1950,35 @@ def run_diagnostics(zdir: str) -> list[DiagnosticItem]:
             fix_action="remove_windivert" if orphan else None,
         )
     )
+
+    from . import windivert_guard
+
+    wd_health = windivert_guard.check_windivert_health()
+    if wd_health.stuck_stop_pending:
+        health_detail = (
+            f"{wd_health.detail} {wd_health.advice}".strip()
+            if wd_health.advice
+            else wd_health.detail
+        )
+        items.append(
+            DiagnosticItem(
+                key="windivert_health",
+                title="Здоровье драйвера WinDivert",
+                status="warn",
+                detail=health_detail,
+                fix_action=None,
+            )
+        )
+    else:
+        items.append(
+            DiagnosticItem(
+                key="windivert_health",
+                title="Здоровье драйвера WinDivert",
+                status="ok",
+                detail=wd_health.detail or f"Состояние: {wd_health.state}",
+                fix_action=None,
+            )
+        )
 
     found_conflicts = [s for s in CONFLICTING_SERVICES if query_service_state(s) != "NOT_INSTALLED"]
     items.append(
@@ -2545,32 +2574,31 @@ def run_quick_connectivity_test(zdir: str) -> list[ConnectivityResult]:
     for dom in user_domains[:6]:
         targets.append((dom, f"https://{dom}"))
 
+    from . import site_probe
+
     def _probe(name: str, url: str) -> ConnectivityResult:
-        rc, out, err = _run_cmd(
-            [
-                "curl.exe",
-                "-s",
-                "-o",
-                "NUL",
-                "-w",
-                "%{http_code} %{time_total}",
-                "--connect-timeout",
-                "3",
-                "-m",
-                "5",
-                url,
-            ],
-            timeout=7,
+        res = site_probe.probe_url_staged(
+            url,
+            name=name,
+            min_bytes=36864,
+            timeout=5.0,
+            check_quic=False,
+            require_min_bytes=False,
         )
-        parts = out.split()
-        code = parts[0] if len(parts) >= 1 else "000"
-        try:
-            sec = float(parts[1]) if len(parts) >= 2 else 0.0
-        except ValueError:
-            sec = 0.0
-        ok = rc == 0 and code != "000"
-        detail = "Доступен" if ok else (err or f"Таймаут / ошибка (rc={rc})")
-        return ConnectivityResult(name=name, url=url, http_code=code, time_sec=sec, ok=ok, detail=detail)
+        if res.ok:
+            detail = f"Доступен ({res.total_ms:.0f} мс)"
+        elif res.failed_stage:
+            detail = f"Этап {res.failed_stage}: {res.detail}"
+        else:
+            detail = res.detail or "Таймаут / ошибка"
+        return ConnectivityResult(
+            name=name,
+            url=url,
+            http_code=res.http_code,
+            time_sec=res.total_ms / 1000.0,
+            ok=res.ok,
+            detail=detail,
+        )
 
     results: list[ConnectivityResult] = []
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -2772,31 +2800,16 @@ def rank_strategy_results(results: list[StrategyBenchResult]) -> list[StrategyBe
 
 
 def _probe_url_quick(url: str) -> tuple[bool, float]:
-    rc, out, _ = _run_cmd(
-        [
-            "curl.exe",
-            "--noproxy",
-            "*",
-            "-s",
-            "-o",
-            "NUL",
-            "-w",
-            "%{http_code} %{time_total}",
-            "--connect-timeout",
-            "2.5",
-            "-m",
-            "4",
-            url,
-        ],
-        timeout=6,
+    from . import site_probe
+
+    res = site_probe.probe_url_staged(
+        url,
+        min_bytes=36864,
+        timeout=4.0,
+        check_quic=False,
+        require_min_bytes=False,
     )
-    parts = out.split()
-    code = parts[0] if parts else "000"
-    try:
-        sec = float(parts[1]) if len(parts) >= 2 else 0.0
-    except ValueError:
-        sec = 0.0
-    return (rc == 0 and code != "000"), sec
+    return res.ok, res.total_ms / 1000.0
 
 
 def benchmark_strategies(

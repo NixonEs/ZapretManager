@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
 from . import APP_VERSION
 from . import backend as bk
 from . import metrics as mt
+from . import tg_lan
 from . import tg_proxy as tg
 from .config import (
     AppConfig,
@@ -55,6 +56,8 @@ from .config import (
 from .help_content import HELP_SECTIONS, TOOLTIPS
 from .interface_text import translate_widgets
 from .network_diagnostics import DIAGNOSTICS as NET_DIAG_PATH, test_network
+from .pending_changes import PendingChange, PendingChangeManager, PendingChangesBar
+from .site_troubleshooter import SiteTroubleshooterDialog
 from .theme import ZapretStyle, create_app_icon, create_nav_icon, interface_stylesheet
 from .ui_dialogs import AutoStrategyDialog, BrowserScanDialog, _detach_running_thread
 from .vpn_page import DATA as VPN_DATA, VpnPage
@@ -105,6 +108,15 @@ class MainWindow(QMainWindow):
         self._tg_poll_busy = False
         self._refresh_all_busy = False
         self._vpn_tab_index = 6
+        self._loading_settings = False
+        self._loading_tg_form = False
+        self._installed_strategy = ""
+        self._saved_yt_mode = ""
+        self._saved_ipset_mode = ""
+        self._saved_gf_mode = ""
+        self._saved_gf_tcp = "1024-65535"
+        self._saved_gf_udp = "1024-65535"
+        self.pending_changes = PendingChangeManager(self)
 
         if app is not None:
             app.setProperty("interface_language", self.cfg.language)
@@ -211,6 +223,11 @@ class MainWindow(QMainWindow):
 
         self._refresh_nav_icons()
         sb_lay.addStretch()
+
+        # Pending changes bar (above status/footer in left sidebar)
+        self.pending_bar = PendingChangesBar(self.pending_changes, sidebar)
+        self.pending_bar.apply_requested.connect(self._on_apply_pending_changes)
+        sb_lay.addWidget(self.pending_bar)
 
         # Tray option toggle
         self.chk_tray = ToggleSwitch("Сворачивать в трей")
@@ -442,6 +459,11 @@ class MainWindow(QMainWindow):
         top_hdr.addWidget(hdr)
         top_hdr.addStretch()
 
+        self.btn_home_doctor = QPushButton("Сайт не открывается?")
+        self.btn_home_doctor.setObjectName("WarnBtn")
+        self.btn_home_doctor.setToolTip("Пошаговая диагностика конкретного домена (DNS → TCP → TLS → 36 КБ → HTTP)")
+        self.btn_home_doctor.clicked.connect(self._on_open_site_troubleshooter)
+
         btn_quick_test = QPushButton("Быстрый тест")
         btn_quick_test.setObjectName("AccentBtn")
         btn_quick_test.setIcon(create_nav_icon("diag", "#67E8F9", 16))
@@ -455,6 +477,7 @@ class MainWindow(QMainWindow):
         btn_refresh.setToolTip("Обновить статус служб и параметров (F5)")
         btn_refresh.clicked.connect(self.refresh_all)
 
+        top_hdr.addWidget(self.btn_home_doctor)
         top_hdr.addWidget(btn_quick_test)
         top_hdr.addWidget(btn_refresh)
         lay.addLayout(top_hdr)
@@ -578,6 +601,7 @@ class MainWindow(QMainWindow):
         self.combo_strategy = QComboBox()
         self.combo_strategy.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo_strategy.setMinimumContentsLength(16)
+        self.combo_strategy.currentTextChanged.connect(self._on_strategy_selection_changed)
         strat_card.root.addWidget(self.combo_strategy)
 
         s_btns = QHBoxLayout()
@@ -776,6 +800,7 @@ class MainWindow(QMainWindow):
             ],
             columns=2,
         )
+        self.yt_tiles.changed.connect(self._on_yt_selection_changed)
         yt_card.root.addWidget(self.yt_tiles)
         yt_btn_row = QHBoxLayout()
         yt_btn_row.addStretch()
@@ -803,6 +828,7 @@ class MainWindow(QMainWindow):
             ],
             columns=3,
         )
+        self.ip_tiles.changed.connect(self._on_ipset_selection_changed)
         ip_card.root.addWidget(self.ip_tiles)
         ip_btn_row = QHBoxLayout()
         ip_btn_row.addStretch()
@@ -832,17 +858,20 @@ class MainWindow(QMainWindow):
             columns=2,
         )
         self.gf_tiles.changed.connect(lambda _k: self._update_game_filter_inputs_state())
+        self.gf_tiles.changed.connect(lambda _k: self._on_gf_selection_changed())
         gf_card.root.addWidget(self.gf_tiles)
 
         gf_ports_row = QHBoxLayout()
         gf_ports_row.addWidget(QLabel("Порты TCP:"))
         self.edit_gf_tcp = QLineEdit("1024-65535")
         self.edit_gf_tcp.setMaximumWidth(210)
+        self.edit_gf_tcp.editingFinished.connect(self._on_gf_selection_changed)
         gf_ports_row.addWidget(self.edit_gf_tcp)
         gf_ports_row.addSpacing(12)
         gf_ports_row.addWidget(QLabel("Порты UDP:"))
         self.edit_gf_udp = QLineEdit("1024-65535")
         self.edit_gf_udp.setMaximumWidth(210)
+        self.edit_gf_udp.editingFinished.connect(self._on_gf_selection_changed)
         gf_ports_row.addWidget(self.edit_gf_udp)
         gf_ports_row.addStretch()
         btn_save_gf = QPushButton("Сохранить Game Filter")
@@ -932,6 +961,8 @@ class MainWindow(QMainWindow):
         self.lbl_tg_addr = QLabel("—")
         self.lbl_tg_addr.setStyleSheet("font-weight: 600; color: #FFFFFF;")
         self.lbl_tg_ver = QLabel("—")
+        self.lbl_tg_engine = QLabel("—")
+        self.lbl_tg_engine.setStyleSheet("color: #67E8F9; font-weight: 600;")
         self.lbl_tg_exe = QLabel("—")
         self.lbl_tg_exe.setObjectName("MutedText")
         self.lbl_tg_exe.setWordWrap(True)
@@ -940,8 +971,10 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.lbl_tg_addr, 0, 1)
         grid.addWidget(QLabel("Версия TG Proxy:"), 1, 0)
         grid.addWidget(self.lbl_tg_ver, 1, 1)
-        grid.addWidget(QLabel("Файл прокси:"), 2, 0)
-        grid.addWidget(self.lbl_tg_exe, 2, 1)
+        grid.addWidget(QLabel("Движок:"), 2, 0)
+        grid.addWidget(self.lbl_tg_engine, 2, 1)
+        grid.addWidget(QLabel("Файл прокси:"), 3, 0)
+        grid.addWidget(self.lbl_tg_exe, 3, 1)
         grid.setColumnStretch(1, 1)
         st_card.root.addLayout(grid)
 
@@ -991,10 +1024,14 @@ class MainWindow(QMainWindow):
         btn_tg_open.clicked.connect(self._on_tg_open_link)
         btn_tg_copy = QPushButton("Скопировать ссылку")
         btn_tg_copy.clicked.connect(self._on_tg_copy_link)
+        self.btn_tg_qr = QPushButton("QR-код для телефона")
+        self.btn_tg_qr.setObjectName("AccentBtn")
+        self.btn_tg_qr.clicked.connect(self._on_tg_open_qr_dialog)
         btn_tg_refresh = QPushButton("Обновить статус")
         btn_tg_refresh.clicked.connect(self._refresh_tg_tab)
         row_connect.addWidget(btn_tg_open)
         row_connect.addWidget(btn_tg_copy)
+        row_connect.addWidget(self.btn_tg_qr)
         row_connect.addStretch()
         row_connect.addWidget(btn_tg_refresh)
         st_card.root.addLayout(row_connect)
@@ -1045,8 +1082,14 @@ class MainWindow(QMainWindow):
         self.chk_tg_autostart = ToggleSwitch("Автозапуск TG Proxy с Windows")
         self.chk_tg_cfproxy = ToggleSwitch("Cloudflare Proxy fallback (cfproxy)")
         self.chk_tg_cfproxy.setToolTip(self._tooltip_html("tg_proxy_cf"))
+        self.chk_tg_lan = ToggleSwitch("Раздавать по Wi-Fi (LAN)")
+        self.chk_tg_lan.setToolTip(
+            "Переводит прокси на 0.0.0.0 и открывает порт в Брандмауэре Windows для подключения телефонов по Wi-Fi."
+        )
+        self.chk_tg_lan.toggled.connect(self._on_tg_lan_toggled)
         main_chk_row.addWidget(self.chk_tg_autostart)
         main_chk_row.addWidget(self.chk_tg_cfproxy)
+        main_chk_row.addWidget(self.chk_tg_lan)
         main_chk_row.addStretch()
         cfg_card.root.addLayout(main_chk_row)
 
@@ -1296,7 +1339,12 @@ class MainWindow(QMainWindow):
         btn_copy_report = QPushButton("Скопировать отчёт")
         btn_copy_report.setToolTip(self._tooltip_html("diag_report"))
         btn_copy_report.clicked.connect(self._on_copy_report)
+        self.btn_diag_doctor = QPushButton("Сайт не открывается?")
+        self.btn_diag_doctor.setObjectName("WarnBtn")
+        self.btn_diag_doctor.setToolTip("Пошаговая диагностика конкретного домена (DNS → TCP → TLS → 36 КБ → HTTP)")
+        self.btn_diag_doctor.clicked.connect(self._on_open_site_troubleshooter)
         diag_btns.addWidget(self.btn_diag)
+        diag_btns.addWidget(self.btn_diag_doctor)
         diag_btns.addWidget(self.btn_fix_ts)
         diag_btns.addWidget(btn_discord_cache)
         diag_btns.addStretch()
@@ -2283,6 +2331,7 @@ class MainWindow(QMainWindow):
         pids_txt = ", ".join(str(p) for p in tst.pids) if tst.pids else "—"
         self.lbl_tg_addr.setText(f"{tst.host}:{tst.port} ({port_txt}, PID: {pids_txt})")
         self.lbl_tg_ver.setText(f"v{tst.local_version}" if tst.local_version != "?" else "не определена")
+        self.lbl_tg_engine.setText(tg_lan.detect_tg_proxy_engine(tst.exe_path))
         self.home_tg_addr.setText(f"{tst.host}:{tst.port}")
 
         if stats:
@@ -2379,23 +2428,29 @@ class MainWindow(QMainWindow):
         autostart_reg: bool,
         log_tail: str,
     ) -> None:
-        self.edit_tg_host.setText(str(tcfg.get("host", "127.0.0.1")))
-        self.edit_tg_port.setText(str(tcfg.get("port", 1443)))
-        self.edit_tg_secret.setText(str(tcfg.get("secret", "")))
-        self.edit_tg_buf.setText(str(tcfg.get("buf_kb", 256)))
-        self.edit_tg_pool.setText(str(tcfg.get("pool_size", 4)))
-        self.chk_tg_autostart.setChecked(autostart_reg or bool(tcfg.get("autostart", False)))
-        self.chk_tg_cfproxy.setChecked(bool(tcfg.get("cfproxy", True)))
-        self.chk_tg_h2.setChecked(bool(tcfg.get("h2", True)))
-        self.chk_tg_verbose.setChecked(bool(tcfg.get("verbose", False)))
-        self.chk_tg_updates.setChecked(bool(tcfg.get("check_updates", True)))
-        dc_list = tcfg.get("dc_ip", [])
-        self.edit_tg_dc.setPlainText("\n".join(str(x) for x in dc_list))
-        self.chk_tg_cf_user.setChecked(bool(tcfg.get("cfproxy_user_domain_enabled", False)))
-        self.edit_tg_cf_user.setText(", ".join(str(x) for x in tcfg.get("cfproxy_user_domain", [])))
-        self.chk_tg_cf_worker.setChecked(bool(tcfg.get("cfproxy_worker_enabled", False)))
-        self.edit_tg_cf_worker.setText(", ".join(str(x) for x in tcfg.get("cfproxy_worker_domain", [])))
-        self.tg_log_box.setPlainText(log_tail)
+        self._loading_tg_form = True
+        try:
+            host_str = str(tcfg.get("host", "127.0.0.1"))
+            self.edit_tg_host.setText(host_str)
+            self.chk_tg_lan.setChecked(host_str.strip() in ("0.0.0.0", "::", "::0"))
+            self.edit_tg_port.setText(str(tcfg.get("port", 1443)))
+            self.edit_tg_secret.setText(str(tcfg.get("secret", "")))
+            self.edit_tg_buf.setText(str(tcfg.get("buf_kb", 256)))
+            self.edit_tg_pool.setText(str(tcfg.get("pool_size", 4)))
+            self.chk_tg_autostart.setChecked(autostart_reg or bool(tcfg.get("autostart", False)))
+            self.chk_tg_cfproxy.setChecked(bool(tcfg.get("cfproxy", True)))
+            self.chk_tg_h2.setChecked(bool(tcfg.get("h2", True)))
+            self.chk_tg_verbose.setChecked(bool(tcfg.get("verbose", False)))
+            self.chk_tg_updates.setChecked(bool(tcfg.get("check_updates", True)))
+            dc_list = tcfg.get("dc_ip", [])
+            self.edit_tg_dc.setPlainText("\n".join(str(x) for x in dc_list))
+            self.chk_tg_cf_user.setChecked(bool(tcfg.get("cfproxy_user_domain_enabled", False)))
+            self.edit_tg_cf_user.setText(", ".join(str(x) for x in tcfg.get("cfproxy_user_domain", [])))
+            self.chk_tg_cf_worker.setChecked(bool(tcfg.get("cfproxy_worker_enabled", False)))
+            self.edit_tg_cf_worker.setText(", ".join(str(x) for x in tcfg.get("cfproxy_worker_domain", [])))
+            self.tg_log_box.setPlainText(log_tail)
+        finally:
+            self._loading_tg_form = False
 
     def refresh_all(self) -> None:
         if self._refresh_all_busy:
@@ -2429,32 +2484,44 @@ class MainWindow(QMainWindow):
 
             st: bk.ZapretStatus = snap["st"]
             strategies: list[str] = data["strategies"]
-            cur_sel = self.combo_strategy.currentText()
-            self.combo_strategy.clear()
-            self.combo_strategy.addItems(strategies)
-            target_bat = (
-                f"{st.active_strategy}.bat"
-                if st.active_strategy
-                else (cur_sel if cur_sel in strategies else bk.pick_default_strategy(strategies))
-            )
-            if target_bat in strategies:
-                self.combo_strategy.setCurrentText(target_bat)
+            self._loading_settings = True
+            try:
+                cur_sel = self.combo_strategy.currentText()
+                self.combo_strategy.clear()
+                self.combo_strategy.addItems(strategies)
+                target_bat = (
+                    f"{st.active_strategy}.bat"
+                    if st.active_strategy
+                    else (cur_sel if cur_sel in strategies else bk.pick_default_strategy(strategies))
+                )
+                if target_bat in strategies:
+                    self.combo_strategy.setCurrentText(target_bat)
+                self._installed_strategy = (
+                    f"{st.active_strategy}.bat" if st.active_strategy else target_bat
+                )
 
-            # Settings 2.0
-            yt_mode: str = snap["yt"]
-            self.pill_ytws.set_state(yt_mode, "ok" if yt_mode != "disabled" else "muted")
-            self.yt_tiles.set_value(yt_mode)
+                # Settings 2.0
+                yt_mode: str = snap["yt"]
+                self._saved_yt_mode = yt_mode
+                self.pill_ytws.set_state(yt_mode, "ok" if yt_mode != "disabled" else "muted")
+                self.yt_tiles.set_value(yt_mode)
 
-            ip_mode, ip_lines, _ = snap["ip_info"]
-            self.pill_ipset.set_state(f"{ip_mode} ({ip_lines})", "info")
-            self.ip_tiles.set_value(ip_mode)
+                ip_mode, ip_lines, _ = snap["ip_info"]
+                self._saved_ipset_mode = ip_mode
+                self.pill_ipset.set_state(f"{ip_mode} ({ip_lines})", "info")
+                self.ip_tiles.set_value(ip_mode)
 
-            gf: bk.GameFilterConfig = snap["gf"]
-            self.pill_gf.set_state(gf.mode, "ok" if gf.mode != "disabled" else "muted")
-            self.gf_tiles.set_value(gf.mode)
-            self.edit_gf_tcp.setText(gf.tcp_range)
-            self.edit_gf_udp.setText(gf.udp_range)
-            self._update_game_filter_inputs_state()
+                gf: bk.GameFilterConfig = snap["gf"]
+                self._saved_gf_mode = gf.mode
+                self._saved_gf_tcp = gf.tcp_range
+                self._saved_gf_udp = gf.udp_range
+                self.pill_gf.set_state(gf.mode, "ok" if gf.mode != "disabled" else "muted")
+                self.gf_tiles.set_value(gf.mode)
+                self.edit_gf_tcp.setText(gf.tcp_range)
+                self.edit_gf_udp.setText(gf.udp_range)
+                self._update_game_filter_inputs_state()
+            finally:
+                self._loading_settings = False
 
             fakes: bk.ActiveFakesInfo = data["fakes"]
             self.combo_fake_discord.clear()
@@ -2610,6 +2677,8 @@ class MainWindow(QMainWindow):
             self.log(msg)
             if ok:
                 self.banner_reinstall.hide()
+                self._installed_strategy = bat_name
+                self.pending_changes.remove("strategy")
                 self.show_toast("Служба zapret установлена и запущена.", "ok")
                 self.refresh_all()
             else:
@@ -2716,6 +2785,8 @@ class MainWindow(QMainWindow):
         ok, msg = bk.set_youtube_ws(self.cfg.zapret_dir, mode)
         self.log(msg)
         if ok:
+            self._saved_yt_mode = mode
+            self.pending_changes.remove("youtube_ws")
             self.banner_reinstall.show()
             self.refresh_status_only()
             self.pill_ytws.set_state(mode, "ok" if mode != "disabled" else "muted")
@@ -2728,25 +2799,316 @@ class MainWindow(QMainWindow):
         if not ok:
             QMessageBox.warning(self, "IPSet", msg)
         else:
+            self._saved_ipset_mode = mode
+            self.pending_changes.remove("ipset")
             self.show_toast(f"IPSet переключён в режим {mode}.", "ok")
         self.refresh_all()
 
     def _on_save_game_filter(self) -> None:
         mode = self.gf_tiles.value() or "disabled"
+        tcp_range = self.edit_gf_tcp.text()
+        udp_range = self.edit_gf_udp.text()
         ok, msg = bk.set_game_filter(
             self.cfg.zapret_dir,
             mode,
-            self.edit_gf_tcp.text(),
-            self.edit_gf_udp.text(),
+            tcp_range,
+            udp_range,
         )
         self.log(msg)
         if not ok:
             QMessageBox.warning(self, "Game Filter", msg)
             return
+        self._saved_gf_mode = mode
+        self._saved_gf_tcp = tcp_range
+        self._saved_gf_udp = udp_range
+        self.pending_changes.remove("game_filter")
         self.banner_reinstall.show()
         self.refresh_status_only()
         self.pill_gf.set_state(mode, "ok" if mode != "disabled" else "muted")
         self.show_toast(f"Game Filter: {mode}. Переустановите службу для применения.", "info")
+
+    # ------------------------------------------------------------------ Pending Changes & Troubleshooter
+    def _on_strategy_selection_changed(self, bat_name: str) -> None:
+        if self._loading_settings or not bat_name or not self._installed_strategy:
+            return
+        if bat_name == self._installed_strategy:
+            self.pending_changes.remove("strategy")
+            return
+        old_bat = self._installed_strategy
+        zdir = self.cfg.zapret_dir
+        self.pending_changes.stage(
+            PendingChange(
+                key="strategy",
+                label="Стратегия",
+                old_display=old_bat,
+                new_display=bat_name,
+                apply_fn=lambda z=zdir, b=bat_name: bk.install_service(z, b),
+                rollback_fn=lambda b=old_bat: self._revert_strategy_combo(b),
+                needs_zapret_restart=True,
+                needs_vpn_restart=False,
+            )
+        )
+
+    def _revert_strategy_combo(self, old_bat: str) -> None:
+        self._loading_settings = True
+        try:
+            idx = self.combo_strategy.findText(old_bat)
+            if idx >= 0:
+                self.combo_strategy.setCurrentIndex(idx)
+        finally:
+            self._loading_settings = False
+
+    def _on_yt_selection_changed(self, mode: str) -> None:
+        if self._loading_settings or not mode or not self._saved_yt_mode:
+            return
+        if mode == self._saved_yt_mode:
+            self.pending_changes.remove("youtube_ws")
+            return
+        old_mode = self._saved_yt_mode
+        zdir = self.cfg.zapret_dir
+        self.pending_changes.stage(
+            PendingChange(
+                key="youtube_ws",
+                label="YouTube WS",
+                old_display=old_mode,
+                new_display=mode,
+                apply_fn=lambda z=zdir, m=mode: bk.set_youtube_ws(z, m),
+                rollback_fn=lambda m=old_mode: self._revert_yt_tiles(m),
+                needs_zapret_restart=True,
+                needs_vpn_restart=False,
+            )
+        )
+
+    def _revert_yt_tiles(self, old_mode: str) -> None:
+        self._loading_settings = True
+        try:
+            self.yt_tiles.set_value(old_mode)
+        finally:
+            self._loading_settings = False
+
+    def _on_ipset_selection_changed(self, mode: str) -> None:
+        if self._loading_settings or not mode or not self._saved_ipset_mode:
+            return
+        if mode == self._saved_ipset_mode:
+            self.pending_changes.remove("ipset")
+            return
+        old_mode = self._saved_ipset_mode
+        zdir = self.cfg.zapret_dir
+        self.pending_changes.stage(
+            PendingChange(
+                key="ipset",
+                label="IPSet Filter",
+                old_display=old_mode,
+                new_display=mode,
+                apply_fn=lambda z=zdir, m=mode: bk.set_ipset_mode(z, m),
+                rollback_fn=lambda m=old_mode: self._revert_ipset_tiles(m),
+                needs_zapret_restart=True,
+                needs_vpn_restart=False,
+            )
+        )
+
+    def _revert_ipset_tiles(self, old_mode: str) -> None:
+        self._loading_settings = True
+        try:
+            self.ip_tiles.set_value(old_mode)
+        finally:
+            self._loading_settings = False
+
+    def _on_gf_selection_changed(self) -> None:
+        if self._loading_settings or not self._saved_gf_mode:
+            return
+        mode = self.gf_tiles.value() or "disabled"
+        tcp_r = self.edit_gf_tcp.text().strip() or "1024-65535"
+        udp_r = self.edit_gf_udp.text().strip() or "1024-65535"
+        old_disp = f"{self._saved_gf_mode} ({self._saved_gf_tcp} / {self._saved_gf_udp})"
+        new_disp = f"{mode} ({tcp_r} / {udp_r})"
+        if (mode, tcp_r, udp_r) == (self._saved_gf_mode, self._saved_gf_tcp, self._saved_gf_udp):
+            self.pending_changes.remove("game_filter")
+            return
+        old_tuple = (self._saved_gf_mode, self._saved_gf_tcp, self._saved_gf_udp)
+        zdir = self.cfg.zapret_dir
+        self.pending_changes.stage(
+            PendingChange(
+                key="game_filter",
+                label="Game Filter",
+                old_display=old_disp,
+                new_display=new_disp,
+                apply_fn=lambda z=zdir, m=mode, t=tcp_r, u=udp_r: bk.set_game_filter(z, m, t, u),
+                rollback_fn=lambda ot=old_tuple: self._revert_gf_controls(*ot),
+                needs_zapret_restart=True,
+                needs_vpn_restart=False,
+            )
+        )
+
+    def _revert_gf_controls(self, old_mode: str, old_tcp: str, old_udp: str) -> None:
+        self._loading_settings = True
+        try:
+            self.gf_tiles.set_value(old_mode)
+            self.edit_gf_tcp.setText(old_tcp)
+            self.edit_gf_udp.setText(old_udp)
+            self._update_game_filter_inputs_state()
+        finally:
+            self._loading_settings = False
+
+    def _on_apply_pending_changes(self) -> None:
+        items = self.pending_changes.items()
+        if not items:
+            return
+        needs_admin = any(it.needs_zapret_restart or it.key == "strategy" for it in items)
+        if needs_admin and not self._ensure_admin_ui():
+            return
+        had_strategy = any(it.key == "strategy" for it in items)
+        keys_order = [it.key for it in items]
+        strategy_bat = next((it.new_display for it in items if it.key == "strategy"), "")
+        needs_reinstall_after = had_strategy and any(
+            k in ("youtube_ws", "game_filter") and keys_order.index(k) > keys_order.index("strategy")
+            for k in keys_order
+        )
+        zdir = self.cfg.zapret_dir
+
+        def _task() -> tuple[bool, list[str], bool, bool]:
+            all_ok, messages, needs_zapret, needs_vpn = self.pending_changes.apply_all()
+            if all_ok and needs_reinstall_after and strategy_bat:
+                ok_s, msg_s = bk.install_service(zdir, strategy_bat)
+                messages.append(msg_s)
+                if not ok_s:
+                    all_ok = False
+            elif all_ok and needs_zapret and not had_strategy:
+                ok_r, msg_r = bk.restart_service(zdir)
+                messages.append(msg_r)
+                if not ok_r:
+                    all_ok = False
+            return all_ok, messages, needs_zapret, needs_vpn
+
+        def _done(res: tuple[bool, list[str], bool, bool]) -> None:
+            all_ok, messages, _needs_zapret, needs_vpn = res
+            for m in messages:
+                if m:
+                    self.log(m)
+            if needs_vpn and hasattr(self, "vpn_page"):
+                msg_v = "Переподключите VPN для применения новых правил."
+                self.log(msg_v)
+                self.show_toast(msg_v, "info", 4500)
+            if all_ok:
+                self.show_toast("Все ожидающие изменения применены.", "ok", 4000)
+            else:
+                detail = "\n".join(m for m in messages if m) or "Не все изменения удалось применить."
+                QMessageBox.warning(self, "Ожидающие изменения", detail)
+            self.refresh_all()
+
+        self._run_async(_task, _done, busy_text="Применение изменений...")
+
+    def _on_open_site_troubleshooter(self) -> None:
+        vpn_running = False
+        vpn_direct: tuple[str, ...] = ()
+        vpn_force: tuple[str, ...] = ()
+        if hasattr(self, "vpn_page"):
+            vpn_running = self.vpn_page.is_running()
+            vpn_direct = self.vpn_page.get_direct_domains()
+            vpn_force = self.vpn_page.get_force_domains()
+
+        dlg = SiteTroubleshooterDialog(
+            zdir=self.cfg.zapret_dir,
+            vpn_running=vpn_running,
+            vpn_direct_domains=vpn_direct,
+            vpn_force_domains=vpn_force,
+            on_add_general=self._doctor_add_general,
+            on_remove_exclude=self._doctor_remove_exclude,
+            on_route_vpn=self._doctor_route_vpn,
+            on_enable_doh=lambda _d: self._on_enable_doh(),
+            on_auto_strategy=lambda _d: self._on_auto_strategy(),
+            parent=self,
+        )
+        dlg.exec()
+
+    def _doctor_add_general(self, domain: str) -> None:
+        clean = (domain or "").strip().lower()
+        if not clean:
+            return
+        raw = bk.read_list_file(self.cfg.zapret_dir, "list-general-user.txt")
+        lines = [ln.strip() for ln in raw.splitlines()]
+        existing = {ln.lower().lstrip("^") for ln in lines if ln and not ln.startswith("#")}
+        if clean in existing:
+            self.show_toast(f"{clean} уже в list-general-user.txt.", "info")
+            return
+        updated_lines = [ln for ln in lines if ln != "domain.example.abc"]
+        updated_lines.append(clean)
+        ok, msg = bk.write_list_file(self.cfg.zapret_dir, "list-general-user.txt", "\n".join(updated_lines))
+        self.log(msg)
+        if not ok:
+            QMessageBox.warning(self, "list-general-user.txt", msg)
+            return
+        if "list-general-user.txt" in self.list_editors:
+            self._loading_lists = True
+            try:
+                self.list_editors["list-general-user.txt"].setPlainText(
+                    bk.read_list_file(self.cfg.zapret_dir, "list-general-user.txt")
+                )
+                self._set_list_dirty("list-general-user.txt", False)
+            finally:
+                self._loading_lists = False
+        self.pending_changes.stage(
+            PendingChange(
+                key="list_general",
+                label="list-general-user.txt",
+                old_display="без домена",
+                new_display=f"+ {clean}",
+                apply_fn=lambda d=clean: (True, f"Домен {d} записан в list-general-user.txt."),
+                needs_zapret_restart=True,
+                needs_vpn_restart=False,
+            )
+        )
+        self.show_toast(f"Добавлен {clean} в list-general-user.txt (примените перезапуск).", "ok")
+
+    def _doctor_remove_exclude(self, domain: str) -> None:
+        clean = (domain or "").strip().lower()
+        if not clean:
+            return
+        raw = bk.read_list_file(self.cfg.zapret_dir, "list-exclude-user.txt")
+        lines = raw.splitlines()
+        new_lines = [
+            ln
+            for ln in lines
+            if ln.strip().lower().lstrip("^") != clean
+            and ln.strip().lower().lstrip("^") != f"*.{clean}"
+        ]
+        if len(new_lines) == len(lines):
+            self.show_toast(f"{clean} не найден в list-exclude-user.txt.", "info")
+            return
+        ok, msg = bk.write_list_file(self.cfg.zapret_dir, "list-exclude-user.txt", "\n".join(new_lines))
+        self.log(msg)
+        if not ok:
+            QMessageBox.warning(self, "list-exclude-user.txt", msg)
+            return
+        if "list-exclude-user.txt" in self.list_editors:
+            self._loading_lists = True
+            try:
+                self.list_editors["list-exclude-user.txt"].setPlainText(
+                    bk.read_list_file(self.cfg.zapret_dir, "list-exclude-user.txt")
+                )
+                self._set_list_dirty("list-exclude-user.txt", False)
+            finally:
+                self._loading_lists = False
+        self.pending_changes.stage(
+            PendingChange(
+                key="list_exclude",
+                label="list-exclude-user.txt",
+                old_display=clean,
+                new_display="удалён",
+                apply_fn=lambda d=clean: (True, f"Домен {d} удалён из list-exclude-user.txt."),
+                needs_zapret_restart=True,
+                needs_vpn_restart=False,
+            )
+        )
+        self.show_toast(f"{clean} удалён из list-exclude-user.txt.", "ok")
+
+    def _doctor_route_vpn(self, domain: str) -> None:
+        if not hasattr(self, "vpn_page"):
+            self.show_toast("Вкладка VPN недоступна.", "warn")
+            return
+        ok, msg = self.vpn_page.add_force_domain(domain)
+        self.log(msg)
+        self.show_toast(msg, "ok" if ok else "warn", 4000)
 
     def _on_replace_fake(self, kind: str) -> None:
         stem = (
@@ -3367,6 +3729,32 @@ class MainWindow(QMainWindow):
         QApplication.clipboard().setText(url)
         self.log("Ссылка tg://proxy скопирована в буфер обмена (secret скрыт).")
         self.show_toast("Ссылка tg://proxy скопирована в буфер обмена.", "ok")
+
+    def _on_tg_lan_toggled(self, enabled: bool) -> None:
+        if self._loading_tg_form:
+            return
+        form = self._collect_tg_form()
+        if enabled:
+            self.edit_tg_host.setText("0.0.0.0")
+            form["host"] = "0.0.0.0"
+            ok, msg = tg.enable_lan_mode(form)
+        else:
+            self.edit_tg_host.setText("127.0.0.1")
+            form["host"] = "127.0.0.1"
+            ok, msg = tg.disable_lan_mode(form)
+        self.log(msg)
+        self.show_toast(msg, "ok" if ok else "warn", 5000)
+        self._refresh_tg_status_only()
+
+    def _on_tg_open_qr_dialog(self) -> None:
+        tcfg = tg.load_tg_config()
+        dlg = tg_lan.TgLanQrDialog(
+            tcfg,
+            exe_path=self.cfg.tg_proxy_exe,
+            on_open_firewall=tg_lan.ensure_tg_firewall_rule,
+            parent=self,
+        )
+        dlg.exec()
 
     def _on_tg_open_logfile(self) -> None:
         if not tg.TG_LOG_FILE.is_file():

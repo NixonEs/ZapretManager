@@ -438,7 +438,23 @@ def build() -> None:
             raise RuntimeError(f"ZIP integrity check failed on: {bad}")
 
     sha256_hex = hashlib.sha256(ZIP_PATH.read_bytes()).hexdigest()
-    SHA256_PATH.write_text(f"{sha256_hex}  {ZIP_PATH.name}\n", encoding="utf-8")
+    sha_lines = [f"{sha256_hex}  {ZIP_PATH.name}"]
+
+    csc_path = Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe")
+    if csc_path.is_file():
+        try:
+            from installer.build_installer import build_installer
+
+            setup_exe = build_installer(DIST_DIR / "ZapretManager-Setup.exe")
+            setup_sha256 = hashlib.sha256(setup_exe.read_bytes()).hexdigest()
+            sha_lines.append(f"{setup_sha256}  {setup_exe.name}")
+            print(f"Built setup installer: {setup_exe} (SHA256: {setup_sha256})")
+        except Exception as exc:
+            print(f"Warning: failed to build online installer ZapretManager-Setup.exe: {exc}")
+    else:
+        print(f"Skipping online installer build (csc.exe not found at {csc_path})")
+
+    SHA256_PATH.write_text("\n".join(sha_lines) + "\n", encoding="utf-8")
 
     synced_final, skipped_files = sync_app_dir(APP_DIR, FINAL_APP_DIR)
 

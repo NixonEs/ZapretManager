@@ -98,6 +98,16 @@ ENGLISH = {
     "Открыть": "Open",
     "Настроить": "Configure",
     "Открыть в Telegram": "Open in Telegram",
+    "Сайт не открывается?": "Site won't open?",
+    "Раздавать по Wi-Fi (LAN)": "Share over Wi-Fi (LAN)",
+    "QR-код для телефона": "QR code for phone",
+    "AdBlock (DNS)": "AdBlock (DNS)",
+    "Split-DNS": "Split-DNS",
+    "Kill Switch": "Kill Switch",
+    "Сбросить Kill Switch": "Reset Kill Switch",
+    "+ Бесплатный WARP": "+ Free WARP",
+    "Проверить задержки": "Check latency",
+    "Переключить узел": "Switch node",
 }
 
 TATAR = {
@@ -189,6 +199,16 @@ TATAR = {
     "Открыть": "Ачу",
     "Настроить": "Көйләү",
     "Открыть в Telegram": "Telegram-да ачу",
+    "Сайт не открывается?": "Сайт ачылмыймы?",
+    "Раздавать по Wi-Fi (LAN)": "Wi-Fi (LAN) аша тарату",
+    "QR-код для телефона": "Телефон өчен QR-код",
+    "AdBlock (DNS)": "AdBlock (DNS)",
+    "Split-DNS": "Split-DNS",
+    "Kill Switch": "Kill Switch",
+    "Сбросить Kill Switch": "Kill Switch ташлау",
+    "+ Бесплатный WARP": "+ Бушлай WARP",
+    "Проверить задержки": "Тоткарлыкларны тикшерү",
+    "Переключить узел": "Төенне алмаштыру",
 }
 
 TRANSLATIONS = {"en": ENGLISH, "tt": TATAR}

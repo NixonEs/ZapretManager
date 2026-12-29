@@ -211,6 +211,53 @@ def build_tg_proxy_url(cfg: dict[str, Any]) -> str:
     return f"tg://proxy?server={host}&port={port}&secret=dd{secret}"
 
 
+def detect_engine(exe_path: str) -> str:
+    from . import tg_lan
+
+    return tg_lan.detect_tg_proxy_engine(exe_path)
+
+
+def get_lan_proxy_url(cfg: dict[str, Any], lan_ip: Optional[str] = None) -> tuple[str, str]:
+    from . import tg_lan
+
+    return tg_lan.build_lan_tg_proxy_url(cfg, lan_ip=lan_ip)
+
+
+def enable_lan_mode(
+    cfg: dict[str, Any],
+    config_path: Path = TG_CONFIG_FILE,
+) -> tuple[bool, str]:
+    from . import tg_lan
+
+    updated = dict(cfg)
+    updated["host"] = "0.0.0.0"
+    ok_cfg, msg_cfg = save_tg_config(updated, config_path=config_path)
+    if not ok_cfg:
+        return False, msg_cfg
+    port = _clamp_int(updated.get("port"), 1443, 1, 65535)
+    ok_fw, msg_fw = tg_lan.ensure_tg_firewall_rule(port)
+    if ok_fw:
+        return True, f"Раздача по Wi-Fi (0.0.0.0:{port}) включена. {msg_fw}"
+    return False, f"Режим 0.0.0.0:{port} сохранён, но правило Брандмауэра не добавлено: {msg_fw}"
+
+
+def disable_lan_mode(
+    cfg: dict[str, Any],
+    config_path: Path = TG_CONFIG_FILE,
+) -> tuple[bool, str]:
+    from . import tg_lan
+
+    updated = dict(cfg)
+    updated["host"] = "127.0.0.1"
+    ok_cfg, msg_cfg = save_tg_config(updated, config_path=config_path)
+    if not ok_cfg:
+        return False, msg_cfg
+    ok_fw, msg_fw = tg_lan.remove_tg_firewall_rule()
+    if ok_fw:
+        return True, f"Раздача по Wi-Fi отключена (127.0.0.1). {msg_fw}"
+    return False, f"Режим 127.0.0.1 сохранён, но правило Брандмауэра не удалено: {msg_fw}"
+
+
 class _STARTUPINFOW(ctypes.Structure):
     _fields_ = [
         ("cb", wintypes.DWORD),

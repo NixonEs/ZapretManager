@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import urllib.error
@@ -42,6 +43,9 @@ from PySide6.QtWidgets import (
 )
 
 from . import backend as bk
+from . import vpn_killswitch
+from . import vpn_latency
+from . import warp_client
 from .config import atomic_write_text, get_app_dir
 from .exception_list import ExceptionList
 from .interface_text import tr
@@ -56,6 +60,7 @@ from .vpn_config import (
     check_openvpn,
     config,
     domain_suffixes,
+    parse_multi_import,
     subscription,
     wireguard,
 )
@@ -340,7 +345,46 @@ def download(url):
         raise ValueError(f"Сервер подписки недоступен ({last_exc})") from None
     if len(data) > 4_000_000:
         raise ValueError("Подписка превышает 4 МБ")
-    return subscription(data.decode("utf-8-sig"))
+    return parse_multi_import(data.decode("utf-8-sig"))
+
+
+def _resolve_profile_server_ips(profile: dict) -> list[str]:
+    """Extract and resolve server IPv4/IPv6 addresses from a VPN profile for Kill Switch."""
+    hosts: list[str] = []
+    node = profile.get("node") if isinstance(profile, dict) else None
+    if isinstance(node, dict):
+        if node.get("server"):
+            hosts.append(str(node["server"]).strip())
+        for peer in node.get("peers") or []:
+            if isinstance(peer, dict) and peer.get("address"):
+                hosts.append(str(peer["address"]).strip())
+
+    ips: list[str] = []
+    seen: set[str] = set()
+    for host in hosts:
+        if not host:
+            continue
+        try:
+            ip_obj = ipaddress.ip_address(host)
+            ip_str = str(ip_obj)
+            if ip_str not in seen:
+                seen.add(ip_str)
+                ips.append(ip_str)
+            continue
+        except ValueError:
+            pass
+        try:
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            for info in infos:
+                addr = str(info[4][0]).strip()
+                ip_obj = ipaddress.ip_address(addr)
+                ip_str = str(ip_obj)
+                if ip_str not in seen:
+                    seen.add(ip_str)
+                    ips.append(ip_str)
+        except (OSError, ValueError):
+            continue
+    return ips
 
 
 def find_unreachable_sites(domains):
@@ -389,6 +433,12 @@ class VpnPage(QWidget):
         self.routing_probe = False
         self.connecting = False
         self.credential_file = None
+        self._killswitch_enabled = False
+        self._latency_map: dict[str, Optional[int]] = {}
+        self._running_profile_index: int = -1
+        self._switch_target_profile: Optional[dict] = None
+        self._delete_buttons: list[QPushButton] = []
+        self._import_buttons: list[QPushButton] = []
         self.proc = QProcess(self)
         self.proc.finished.connect(self.finished)
         self.proc.errorOccurred.connect(lambda _: self.status.setText("Ошибка запуска VPN"))
@@ -444,7 +494,25 @@ class VpnPage(QWidget):
 
         self.active_profile = QLabel()
         self.active_profile.setWordWrap(True)
-        layout.addWidget(self.active_profile)
+        active_row = QHBoxLayout()
+        active_row.setSpacing(8)
+        active_row.addWidget(self.active_profile, 1)
+        self.btn_switch_node = QPushButton("Переключить узел")
+        self.btn_switch_node.setObjectName("AccentBtn")
+        self.btn_switch_node.setMinimumHeight(34)
+        self.btn_switch_node.clicked.connect(lambda: self.guard(self.switch_node))
+        self.btn_switch_node.hide()
+        active_row.addWidget(self.btn_switch_node)
+        self.btn_check_latency = QPushButton("Проверить задержки")
+        self.btn_check_latency.setMinimumHeight(34)
+        self.btn_check_latency.clicked.connect(self._on_check_latency)
+        active_row.addWidget(self.btn_check_latency)
+        self.btn_add_warp = QPushButton("+ Бесплатный WARP")
+        self.btn_add_warp.setObjectName("SuccessBtn")
+        self.btn_add_warp.setMinimumHeight(34)
+        self.btn_add_warp.clicked.connect(self._on_register_warp)
+        active_row.addWidget(self.btn_add_warp)
+        layout.addLayout(active_row)
         self.list = QComboBox(self)
         self.list.hide()
         self.list.addItems([p["name"] for p in self.profiles])
@@ -496,6 +564,12 @@ class VpnPage(QWidget):
             button.clicked.connect(lambda _, callback=fn: self.guard(callback))
             button.setMinimumHeight(40)
             group.insertWidget(0, button)
+            self._import_buttons.append(button)
+
+        self.btn_paste_import = QPushButton("Вставить из буфера")
+        self.btn_paste_import.setMinimumHeight(40)
+        self.btn_paste_import.clicked.connect(lambda: self.guard(self.paste_from_clipboard))
+        sub_group.insertWidget(1, self.btn_paste_import)
 
         routing = QFormLayout()
         self.route_mode = QComboBox()
@@ -507,6 +581,56 @@ class VpnPage(QWidget):
         self.adguard = QCheckBox("Фильтровать рекламу через AdGuard DNS")
         self.adguard.setChecked(bool(self.data.get("adguard", False)))
         routing.addRow(self.adguard)
+
+        self.split_dns_check = QCheckBox("Split-DNS")
+        self.split_dns_check.setChecked(bool(self.data.get("split_dns", True)))
+        self.split_dns_check.setToolTip(
+            "Российские и прямые домены идут через системный DNS, VPN-домены — через зашифрованный DNS внутри туннеля."
+        )
+        routing.addRow(self.split_dns_check)
+
+        adblock_row = QHBoxLayout()
+        adblock_row.setSpacing(8)
+        self.adblock_check = QCheckBox("AdBlock (DNS)")
+        self.adblock_check.setChecked(bool(self.data.get("adblock", False)))
+        self.adblock_list_combo = QComboBox()
+        for ab_label, ab_key in (("AdGuard", "adguard"), ("OISD", "oisd"), ("HaGeZi", "hagezi")):
+            self.adblock_list_combo.addItem(ab_label, ab_key)
+        saved_lists = self.data.get("adblock_lists")
+        if isinstance(saved_lists, list) and saved_lists:
+            idx_ab = self.adblock_list_combo.findData(str(saved_lists[0]).strip().lower())
+            if idx_ab >= 0:
+                self.adblock_list_combo.setCurrentIndex(idx_ab)
+        self.adblock_whitelist_edit = QLineEdit()
+        saved_wl = self.data.get("adblock_whitelist")
+        if isinstance(saved_wl, list):
+            self.adblock_whitelist_edit.setText(", ".join(str(x) for x in saved_wl if str(x).strip()))
+        elif isinstance(saved_wl, str):
+            self.adblock_whitelist_edit.setText(saved_wl)
+        self.adblock_whitelist_edit.setPlaceholderText("Белый список доменов (через запятую)")
+        adblock_row.addWidget(self.adblock_check)
+        adblock_row.addWidget(self.adblock_list_combo)
+        adblock_row.addWidget(self.adblock_whitelist_edit, 1)
+        routing.addRow(adblock_row)
+
+        ks_row = QHBoxLayout()
+        ks_row.setSpacing(8)
+        self.kill_switch_check = QCheckBox("Kill Switch")
+        self.kill_switch_check.setChecked(bool(self.data.get("kill_switch", False)))
+        self.kill_switch_check.setToolTip(
+            "Блокирует исходящий трафик мимо VPN через Брандмауэр Windows при активном подключении."
+        )
+        self.btn_reset_killswitch = QPushButton("Сбросить Kill Switch")
+        self.btn_reset_killswitch.setObjectName("DangerBtn")
+        self.btn_reset_killswitch.setToolTip(
+            "Аварийно удаляет все правила Брандмауэра ZapretManager_KillSwitch_*."
+        )
+        self.btn_reset_killswitch.clicked.connect(self._on_reset_killswitch)
+        ks_row.addWidget(self.kill_switch_check)
+        ks_row.addStretch()
+        ks_row.addWidget(self.btn_reset_killswitch)
+        routing.addRow(ks_row)
+
         layout.addLayout(routing)
         self.lbl_rules_notice = QLabel(
             "Для профилей AmneziaWG и OpenVPN маршруты задаются внутри конфига (.conf/.ovpn). "
@@ -582,6 +706,11 @@ class VpnPage(QWidget):
 
         for signal in (
             self.adguard.toggled,
+            self.split_dns_check.toggled,
+            self.adblock_check.toggled,
+            self.adblock_list_combo.currentIndexChanged,
+            self.adblock_whitelist_edit.editingFinished,
+            self.kill_switch_check.toggled,
             self.route_mode.currentIndexChanged,
             self.force_sites.changed,
             self.auto_route_sites.toggled,
@@ -685,16 +814,142 @@ class VpnPage(QWidget):
         profiles = QListWidget()
         profiles.setMinimumHeight(205)
         profiles.currentItemChanged.connect(self.choose_profile)
-        profiles.itemDoubleClicked.connect(lambda _: self.guard(self.toggle))
+        profiles.itemDoubleClicked.connect(lambda item: self.guard(lambda: self._on_profile_double_clicked(item)))
         panel_layout.addWidget(profiles)
         actions = QHBoxLayout()
         delete = QPushButton("Удалить профиль")
         delete.setMinimumHeight(40)
         delete.clicked.connect(self.delete_profile)
         actions.addWidget(delete)
+        self._delete_buttons.append(delete)
         panel_layout.addLayout(actions)
         self.profile_tabs.addTab(panel, title)
         return profiles, actions
+
+    def _on_profile_double_clicked(self, item) -> None:
+        if item is not None:
+            idx = item.data(Qt.ItemDataRole.UserRole)
+            if idx is not None:
+                self.list.setCurrentIndex(idx)
+        running = self.proc.state() != QProcess.ProcessState.NotRunning
+        if running and not self.awg and 0 <= self.list.currentIndex() < len(self.profiles):
+            if self.list.currentIndex() != self._running_profile_index:
+                self.switch_node()
+                return
+        self.toggle()
+
+    def _on_register_warp(self) -> None:
+        def _done(res: tuple[bool, dict, str]) -> None:
+            ok, profile, msg = res
+            self.status.setText(msg)
+            self.owner.log(msg)
+            if ok and profile:
+                self.add([profile])
+                self.owner.show_toast(msg, "ok", 5000)
+            else:
+                self.owner.show_toast(msg, "error", 5000)
+
+        self.owner._run_async(
+            warp_client.register_cloudflare_warp,
+            _done,
+            busy_btn=self.btn_add_warp,
+            busy_text="Регистрация WARP…",
+        )
+
+    def _on_check_latency(self) -> None:
+        if not self.profiles:
+            self.owner.show_toast("Нет профилей для проверки задержки.", "info", 3000)
+            return
+        snapshot = list(self.profiles)
+
+        def _done(results: dict[str, Optional[int]]) -> None:
+            self._latency_map = dict(results)
+            self.rebuild_profiles(reveal=False)
+            reachable = sum(1 for v in results.values() if v is not None)
+            msg = f"Задержки проверены: доступно {reachable} из {len(results)} узлов."
+            self.status.setText(msg)
+            self.owner.log(msg)
+            self.owner.show_toast(msg, "ok" if reachable else "warn", 4000)
+
+        self.owner._run_async(
+            vpn_latency.probe_nodes_latency,
+            _done,
+            snapshot,
+            busy_btn=self.btn_check_latency,
+            busy_text="Проверка…",
+        )
+
+    def _on_reset_killswitch(self) -> None:
+        ok, msg = vpn_killswitch.disable_killswitch()
+        if ok:
+            self._killswitch_enabled = False
+        self.status.setText(msg)
+        self.owner.log(msg)
+        self.owner.show_toast(msg, "ok" if ok else "warn", 4500)
+
+    def switch_node(self) -> None:
+        if self.connecting or self.routing_probe:
+            return
+        idx = self.list.currentIndex()
+        if not (0 <= idx < len(self.profiles)):
+            return
+        target = self.profiles[idx]
+        if self.awg:
+            self.owner.show_toast("Для смены узла сначала отключите службу AmneziaWG.", "warn", 4000)
+            return
+        if self.proc.state() == QProcess.ProcessState.NotRunning:
+            self.start_profile(target)
+            return
+        if target.get("kind") == "openvpn":
+            self.owner.show_toast("Для переключения на OpenVPN сначала остановите текущий VPN.", "warn", 4000)
+            return
+        self._switch_target_profile = target
+        pid = self.proc.processId()
+        self.status.setText(f"Переключение на «{target['name']}»…")
+        self.proc.terminate()
+
+        def _force_kill():
+            if self.proc.state() != QProcess.ProcessState.NotRunning and self.proc.processId() == pid:
+                self.proc.kill()
+
+        QTimer.singleShot(2000, _force_kill)
+
+    def is_running(self) -> bool:
+        return bool(self.awg or self.proc.state() != QProcess.ProcessState.NotRunning)
+
+    def get_direct_domains(self) -> tuple[str, ...]:
+        domains: list[str] = []
+        for entry in self.sites.entries:
+            if entry.get("enabled") and entry.get("value"):
+                domains.append(str(entry["value"]))
+        for d in self.data.get("default_direct_sites", DEFAULT_DIRECT_SITES):
+            if d and d not in domains:
+                domains.append(str(d))
+        return tuple(domains)
+
+    def get_force_domains(self) -> tuple[str, ...]:
+        return tuple(
+            str(entry["value"])
+            for entry in self.force_sites.entries
+            if entry.get("enabled") and entry.get("value")
+        )
+
+    def add_force_domain(self, domain: str) -> tuple[bool, str]:
+        cleaned = (domain or "").strip().lower()
+        if not cleaned:
+            return False, "Пустой домен."
+        existing = {str(e.get("value") or "").strip().lower() for e in self.force_sites.entries}
+        if cleaned in existing:
+            return True, f"Домен {cleaned} уже есть в принудительном списке VPN."
+        self.force_sites.add_values([cleaned])
+        self.save()
+        return True, f"Домен {cleaned} добавлен в список «Всегда через VPN»."
+
+    def _adblock_whitelist_list(self) -> list[str]:
+        raw = self.adblock_whitelist_edit.text().strip()
+        if not raw:
+            return []
+        return [item.strip() for item in re.split(r"[,;\s]+", raw) if item.strip()]
 
     def choose_profile(self, item, _previous):
         if item is not None:
@@ -711,7 +966,7 @@ class VpnPage(QWidget):
             for index, profile in ordered:
                 kind = profile["kind"]
                 source = profile.get("source", "")
-                is_sub = bool(source) or kind in ("vless", "hysteria", "hysteria2")
+                is_sub = bool(source) or kind in ("vless", "vmess", "trojan", "shadowsocks", "tuic", "hysteria", "hysteria2")
                 target = self.sub_profiles if is_sub else self.file_profiles
                 if is_sub and source != last_group:
                     if source:
@@ -729,10 +984,19 @@ class VpnPage(QWidget):
                     "awg": "AmneziaWG",
                     "openvpn": "OpenVPN",
                     "vless": "VLESS",
+                    "vmess": "VMess",
+                    "trojan": "Trojan",
+                    "shadowsocks": "Shadowsocks",
+                    "tuic": "TUIC",
                     "hysteria": "Hysteria",
                     "hysteria2": "Hysteria 2",
                 }.get(kind, kind)
-                item = QListWidgetItem(f"{profile['name']}  ·  {protocol}", target)
+                lat_key = str(profile.get("id") or profile.get("name") or "")
+                badge = ""
+                if lat_key in self._latency_map:
+                    ms_val = self._latency_map[lat_key]
+                    badge = f"  ·  {ms_val} ms" if ms_val is not None else "  ·  недоступен"
+                item = QListWidgetItem(f"{profile['name']}  ·  {protocol}{badge}", target)
                 item.setData(Qt.ItemDataRole.UserRole, index)
                 item.setSizeHint(QSize(0, 42))
                 if index == selected:
@@ -879,9 +1143,15 @@ class VpnPage(QWidget):
             QMessageBox.warning(self, "VPN", str(exc))
 
     def save(self, *_):
+        ab_key = str(self.adblock_list_combo.currentData() or "adguard").strip().lower()
         self.data.update(
             index=self.list.currentIndex(),
             adguard=self.adguard.isChecked(),
+            split_dns=self.split_dns_check.isChecked(),
+            adblock=self.adblock_check.isChecked(),
+            adblock_lists=[ab_key],
+            adblock_whitelist=self._adblock_whitelist_list(),
+            kill_switch=self.kill_switch_check.isChecked(),
             route_mode=self.route_mode.currentData(),
             force_entries=self.force_sites.entries,
             auto_server=self.auto_server.isChecked(),
@@ -938,17 +1208,43 @@ class VpnPage(QWidget):
                     "Доменная маршрутизация, гибрид и исключения приложений работают в sing-box-lx."
                 )
         self.lbl_rules_notice.setVisible(not supports_rules)
-        self.split.setEnabled(supports_rules)
-        self.route_mode.setEnabled(supports_rules)
-        self.force_sites.setEnabled(supports_rules)
+        editable = (not running) and (not pending)
+        self.split.setEnabled(supports_rules and editable)
+        self.route_mode.setEnabled(supports_rules and editable)
+        self.adguard.setEnabled(editable)
+        self.split_dns_check.setEnabled(supports_rules and editable)
+        self.adblock_check.setEnabled(supports_rules and editable)
+        self.adblock_list_combo.setEnabled(supports_rules and editable and self.adblock_check.isChecked())
+        self.adblock_whitelist_edit.setEnabled(supports_rules and editable and self.adblock_check.isChecked())
+        self.kill_switch_check.setEnabled(supports_rules and editable)
+        self.force_sites.setEnabled(supports_rules and editable)
         for widget in self.rule_widgets:
-            widget.setEnabled(supports_rules and self.split.isChecked())
+            widget.setEnabled(supports_rules and editable and self.split.isChecked())
         default_cnt = len(self.data.get("default_direct_sites", DEFAULT_DIRECT_SITES))
-        self.default_sites.setEnabled(not running and not pending)
+        self.default_sites.setEnabled(editable)
         self.default_sites.setToolTip(f"Текущих доменов по умолчанию: {default_cnt}")
-        self.auto_route_sites.setEnabled(supports_rules)
-        self.probe_sites.setEnabled(supports_rules and self.auto_route_sites.isChecked())
-        self.setEnabled(not running and not pending)
+        self.auto_route_sites.setEnabled(supports_rules and editable)
+        self.probe_sites.setEnabled(supports_rules and editable and self.auto_route_sites.isChecked())
+        self.auto_server.setEnabled(editable)
+        self.btn_add_warp.setEnabled(editable)
+        self.btn_paste_import.setEnabled(editable)
+        for btn in self._import_buttons:
+            btn.setEnabled(editable)
+        for btn in self._delete_buttons:
+            btn.setEnabled(editable)
+        if not editable:
+            self.sub_refresh.setEnabled(False)
+        can_switch = (
+            running
+            and not self.awg
+            and not pending
+            and 0 <= index < len(self.profiles)
+            and index != self._running_profile_index
+        )
+        self.btn_switch_node.setVisible(running and not self.awg)
+        self.btn_switch_node.setEnabled(can_switch)
+        self.btn_check_latency.setEnabled(not pending)
+        self.btn_reset_killswitch.setEnabled(True)
 
     def add(self, profiles, source=""):
         for p in profiles:
@@ -967,7 +1263,12 @@ class VpnPage(QWidget):
         self.save()
 
     def file(self):
-        filename, _ = QFileDialog.getOpenFileName(self, "Импорт VPN", "", "VPN (*.conf *.ovpn *.txt)")
+        filename, _ = QFileDialog.getOpenFileName(
+            self,
+            "Импорт VPN",
+            "",
+            "VPN (*.conf *.ovpn *.txt *.json *.yaml *.yml)",
+        )
         if not filename:
             return
         path = Path(filename)
@@ -989,11 +1290,28 @@ class VpnPage(QWidget):
                 p = dict(name=path.stem, kind="wireguard", node=node, imported_mtu=node["mtu"])
                 node["mtu"] = 1280
         else:
-            profiles, skipped = subscription(raw)
+            profiles, skipped = parse_multi_import(raw)
             self.add(profiles)
             self.status.setText(f"Импортировано {len(profiles)}, пропущено {skipped}")
             return
         self.add([p])
+
+    def paste_from_clipboard(self):
+        cb = QApplication.clipboard()
+        text = (cb.text() if cb is not None else "").strip()
+        if not text:
+            raise ValueError("Буфер обмена пуст.")
+        if text.lower().startswith("happ://add/"):
+            text = text[len("happ://add/") :]
+            if not text.startswith("https://"):
+                text = urllib.parse.unquote(text)
+        if text.startswith("https://"):
+            self.fetch(text)
+            return
+        profiles, skipped = parse_multi_import(text)
+        self.add(profiles)
+        self.status.setText(f"Импортировано {len(profiles)}, пропущено {skipped}")
+        self.owner.show_toast(f"Импортировано {len(profiles)}, пропущено {skipped}", "ok", 4000)
 
     def url(self):
         url, ok = QInputDialog.getText(self, "VPN", "HTTPS-подписка или ссылка на узел")
@@ -1002,11 +1320,13 @@ class VpnPage(QWidget):
             if url.lower().startswith("happ://add/"):
                 url = url[len("happ://add/") :]
                 if not url.startswith("https://"):
-                    url = unquote(url)
+                    url = urllib.parse.unquote(url)
             if url.startswith("https://"):
                 self.fetch(url.strip())
             else:
-                self.add(subscription(url.strip())[0])
+                profiles, skipped = parse_multi_import(url.strip())
+                self.add(profiles)
+                self.status.setText(f"Импортировано {len(profiles)}, пропущено {skipped}")
 
     def refresh(self):
         i = self.list.currentIndex()
@@ -1065,6 +1385,7 @@ class VpnPage(QWidget):
             return
 
         if self.proc.state() != QProcess.ProcessState.NotRunning:
+            self._switch_target_profile = None
             pid = self.proc.processId()
             self.proc.terminate()
             self.status.setText("Останавливается VPN…")
@@ -1198,6 +1519,7 @@ class VpnPage(QWidget):
                     if profile["kind"] == run_profile["kind"] and profile.get("source") == run_profile.get("source")
                 ]
             target = DATA / "active.json"
+            ab_key = str(self.adblock_list_combo.currentData() or "adguard").strip().lower()
             cfg_payload = config(
                 run_profile,
                 self.split.isChecked(),
@@ -1210,20 +1532,44 @@ class VpnPage(QWidget):
                 mode=self.route_mode.currentData(),
                 force_entries=self.force_sites.entries,
                 adguard=self.adguard.isChecked(),
+                split_dns=self.split_dns_check.isChecked(),
+                adblock=self.adblock_check.isChecked(),
+                adblock_lists=(ab_key,),
+                adblock_whitelist=tuple(self._adblock_whitelist_list()),
+                kill_switch=self.kill_switch_check.isChecked(),
             )
             atomic_write_text(target, json.dumps(cfg_payload, ensure_ascii=False, indent=2), encoding="utf-8")
             args = ["run", "-c", str(target)]
 
         if not exe.exists():
             self.clear_credentials()
+            if self._killswitch_enabled:
+                vpn_killswitch.disable_killswitch()
+                self._killswitch_enabled = False
             raise ValueError("Компонент не установлен: " + str(exe))
+
+        if p["kind"] != "openvpn" and self.kill_switch_check.isChecked():
+            server_ips = _resolve_profile_server_ips(run_profile)
+            ok_ks, msg_ks = vpn_killswitch.enable_killswitch(server_ips, tun_interface="ZapretManager")
+            if not ok_ks:
+                self.clear_credentials()
+                raise ValueError(msg_ks)
+            self._killswitch_enabled = True
+            self.owner.log(msg_ks)
 
         self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self.proc.setStandardOutputFile(str(DATA / "vpn.log"))
         self.proc.start(str(exe), args)
         if not self.proc.waitForStarted(3000):
             self.clear_credentials()
+            if self._killswitch_enabled:
+                vpn_killswitch.disable_killswitch()
+                self._killswitch_enabled = False
             raise ValueError(self.proc.errorString())
+        try:
+            self._running_profile_index = self.profiles.index(p)
+        except ValueError:
+            self._running_profile_index = self.list.currentIndex()
         self.connecting = True
         self.status.setText("Запускается VPN…")
         pid = self.proc.processId()
@@ -1282,13 +1628,23 @@ class VpnPage(QWidget):
 
     def finished(self, code, *_):
         self.connecting = False
+        self._running_profile_index = -1
         record("vpn_process_exit", exit_code=code, **self.diagnostic_state())
         self.clear_credentials()
+        next_profile = self._switch_target_profile
+        self._switch_target_profile = None
+        if next_profile is None and self._killswitch_enabled:
+            vpn_killswitch.disable_killswitch()
+            self._killswitch_enabled = False
         self.status.setText(f"Процесс VPN завершён ({code}). Журнал: {DATA / 'vpn.log'}")
         self.sync()
+        if next_profile is not None:
+            self.guard(lambda: self.start_profile(next_profile))
 
     def shutdown(self):
         self.connecting = False
+        self._switch_target_profile = None
+        self._running_profile_index = -1
         if self.awg:
             try:
                 self.awg_cmd("/uninstalltunnelservice", self.awg)
@@ -1302,4 +1658,10 @@ class VpnPage(QWidget):
             if not self.proc.waitForFinished(2000):
                 self.proc.kill()
                 self.proc.waitForFinished(1500)
+        if self._killswitch_enabled:
+            try:
+                vpn_killswitch.disable_killswitch()
+            except Exception:
+                pass
+            self._killswitch_enabled = False
         self.clear_credentials()
