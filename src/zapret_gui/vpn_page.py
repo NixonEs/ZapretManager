@@ -1544,7 +1544,7 @@ class VpnPage(QWidget):
         if not exe.exists():
             self.clear_credentials()
             if self._killswitch_enabled:
-                vpn_killswitch.disable_killswitch()
+                vpn_killswitch.disable_killswitch(full_sweep=False)
                 self._killswitch_enabled = False
             raise ValueError("Компонент не установлен: " + str(exe))
 
@@ -1563,7 +1563,7 @@ class VpnPage(QWidget):
         if not self.proc.waitForStarted(3000):
             self.clear_credentials()
             if self._killswitch_enabled:
-                vpn_killswitch.disable_killswitch()
+                vpn_killswitch.disable_killswitch(full_sweep=False)
                 self._killswitch_enabled = False
             raise ValueError(self.proc.errorString())
         try:
@@ -1634,12 +1634,21 @@ class VpnPage(QWidget):
         next_profile = self._switch_target_profile
         self._switch_target_profile = None
         if next_profile is None and self._killswitch_enabled:
-            vpn_killswitch.disable_killswitch()
+            vpn_killswitch.disable_killswitch(full_sweep=False)
             self._killswitch_enabled = False
         self.status.setText(f"Процесс VPN завершён ({code}). Журнал: {DATA / 'vpn.log'}")
         self.sync()
         if next_profile is not None:
-            self.guard(lambda: self.start_profile(next_profile))
+            def _switch_start() -> None:
+                try:
+                    self.start_profile(next_profile)
+                except Exception:
+                    if self._killswitch_enabled and self.proc.state() != QProcess.ProcessState.Running:
+                        vpn_killswitch.disable_killswitch(full_sweep=False)
+                        self._killswitch_enabled = False
+                    raise
+
+            self.guard(_switch_start)
 
     def shutdown(self):
         self.connecting = False
@@ -1660,7 +1669,7 @@ class VpnPage(QWidget):
                 self.proc.waitForFinished(1500)
         if self._killswitch_enabled:
             try:
-                vpn_killswitch.disable_killswitch()
+                vpn_killswitch.disable_killswitch(full_sweep=False)
             except Exception:
                 pass
             self._killswitch_enabled = False

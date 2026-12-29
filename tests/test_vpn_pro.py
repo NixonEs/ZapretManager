@@ -18,7 +18,13 @@ from zapret_gui import vpn_killswitch as ks
 from zapret_gui import vpn_latency as lat
 from zapret_gui import warp_client as warp
 
-SING_BOX_EXE = Path(r"C:\Users\Nixon\AppData\Local\ZapretManager\vpn\bin\sing-box.exe")
+SING_BOX_EXE = (
+    Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
+    / "ZapretManager"
+    / "vpn"
+    / "bin"
+    / "sing-box.exe"
+)
 
 
 def _sing_box_check(cfg: dict) -> tuple[int, str]:
@@ -448,6 +454,9 @@ class TestKillSwitch(unittest.TestCase):
             ok2, msg2 = ks.enable_killswitch(["198.51.100.1"], "bad;iface")
             self.assertFalse(ok2)
             self.assertIn("TUN", msg2)
+            ok3, msg3 = ks.enable_killswitch([], "ZapretManager")
+            self.assertFalse(ok3)
+            self.assertIn("IP", msg3)
             m_run.assert_not_called()
 
     def test_enable_disable_and_status_commands(self) -> None:

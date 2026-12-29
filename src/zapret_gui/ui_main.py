@@ -2957,31 +2957,70 @@ class MainWindow(QMainWindow):
         needs_admin = any(it.needs_zapret_restart or it.key == "strategy" for it in items)
         if needs_admin and not self._ensure_admin_ui():
             return
-        had_strategy = any(it.key == "strategy" for it in items)
-        keys_order = [it.key for it in items]
-        strategy_bat = next((it.new_display for it in items if it.key == "strategy"), "")
-        needs_reinstall_after = had_strategy and any(
-            k in ("youtube_ws", "game_filter") and keys_order.index(k) > keys_order.index("strategy")
-            for k in keys_order
-        )
+
+        non_strategy_items = [it for it in items if it.key != "strategy"]
+        strategy_item = next((it for it in items if it.key == "strategy"), None)
         zdir = self.cfg.zapret_dir
 
-        def _task() -> tuple[bool, list[str], bool, bool]:
-            all_ok, messages, needs_zapret, needs_vpn = self.pending_changes.apply_all()
-            if all_ok and needs_reinstall_after and strategy_bat:
-                ok_s, msg_s = bk.install_service(zdir, strategy_bat)
-                messages.append(msg_s)
-                if not ok_s:
+        def _task() -> tuple[bool, list[str], list[str], bool]:
+            all_ok = True
+            messages: list[str] = []
+            succeeded_keys: list[str] = []
+            needs_zapret = False
+            needs_vpn = False
+
+            # Apply non-strategy settings first so a single install/restart picks them all up.
+            for item in non_strategy_items:
+                try:
+                    ok, msg = item.apply_fn()
+                except Exception as exc:
+                    ok, msg = False, f"{item.label}: {exc}"
+                if msg:
+                    messages.append(msg)
+                if ok:
+                    succeeded_keys.append(item.key)
+                    if item.needs_zapret_restart:
+                        needs_zapret = True
+                    if item.needs_vpn_restart:
+                        needs_vpn = True
+                else:
                     all_ok = False
-            elif all_ok and needs_zapret and not had_strategy:
+
+            needs_binpath_rebuild = (strategy_item is not None) or any(
+                k in ("youtube_ws", "game_filter") for k in succeeded_keys
+            )
+
+            if all_ok and needs_binpath_rebuild:
+                target_bat = strategy_item.new_display if strategy_item is not None else ""
+                if not target_bat:
+                    active_stem = bk.get_status(zdir).active_strategy
+                    if active_stem:
+                        target_bat = f"{active_stem}.bat"
+                if target_bat:
+                    ok_s, msg_s = bk.install_service(zdir, target_bat)
+                    if msg_s:
+                        messages.append(msg_s)
+                    if ok_s:
+                        if strategy_item is not None:
+                            succeeded_keys.append(strategy_item.key)
+                    else:
+                        all_ok = False
+                elif strategy_item is not None:
+                    messages.append("Не удалось определить стратегию для установки службы.")
+                    all_ok = False
+            elif all_ok and needs_zapret:
                 ok_r, msg_r = bk.restart_service(zdir)
-                messages.append(msg_r)
+                if msg_r:
+                    messages.append(msg_r)
                 if not ok_r:
                     all_ok = False
-            return all_ok, messages, needs_zapret, needs_vpn
 
-        def _done(res: tuple[bool, list[str], bool, bool]) -> None:
-            all_ok, messages, _needs_zapret, needs_vpn = res
+            return all_ok, messages, succeeded_keys, needs_vpn
+
+        def _done(res: tuple[bool, list[str], list[str], bool]) -> None:
+            all_ok, messages, succeeded_keys, needs_vpn = res
+            for k in succeeded_keys:
+                self.pending_changes.remove(k)
             for m in messages:
                 if m:
                     self.log(m)

@@ -310,6 +310,96 @@ class TestV320Integration(unittest.TestCase):
                     win._doctor_route_vpn("force.example.com")
                     self.assertIn("force.example.com", vp.get_force_domains())
 
+                    # PendingChanges apply ordering: non-strategy first, single install_service, main-thread remove()
+                    call_order: list[str] = []
+                    applied_threads: list[int] = []
+                    import threading
+                    from zapret_gui.pending_changes import PendingChange
+
+                    main_tid = threading.get_ident()
+                    win.pending_changes.clear()
+                    win.pending_changes.stage(
+                        PendingChange(
+                            key="strategy",
+                            label="Стратегия",
+                            old_display="general.bat",
+                            new_display="general (ALT11).bat",
+                            apply_fn=lambda: (True, "Strat queued"),
+                        )
+                    )
+                    win.pending_changes.stage(
+                        PendingChange(
+                            key="youtube_ws",
+                            label="YouTube WS",
+                            old_display="disabled",
+                            new_display="ws-disorder2",
+                            apply_fn=lambda: (call_order.append("youtube_ws") or True, "YT set"),
+                        )
+                    )
+                    win.pending_changes.changed.connect(
+                        lambda _c: applied_threads.append(threading.get_ident())
+                    )
+
+                    def _fake_run_async(fn, on_done, *args, busy_text=None):
+                        res = fn(*args)
+                        on_done(res)
+
+                    with (
+                        mock.patch.object(win, "_ensure_admin_ui", return_value=True),
+                        mock.patch.object(win, "_run_async", side_effect=_fake_run_async),
+                        mock.patch.object(
+                            bk,
+                            "install_service",
+                            side_effect=lambda _z, b: (call_order.append(f"install:{b}") or True, "Installed"),
+                        ) as m_inst,
+                        mock.patch.object(bk, "restart_service") as m_rest,
+                        mock.patch.object(win, "refresh_all"),
+                    ):
+                        win._on_apply_pending_changes()
+
+                    self.assertEqual(call_order, ["youtube_ws", "install:general (ALT11).bat"])
+                    self.assertEqual(m_inst.call_count, 1)
+                    m_rest.assert_not_called()
+                    self.assertEqual(win.pending_changes.count(), 0)
+                    self.assertTrue(all(tid == main_tid for tid in applied_threads))
+
+                    # Setting alone (youtube_ws without strategy) must rebuild binPath via install_service once
+                    call_order.clear()
+                    win.pending_changes.stage(
+                        PendingChange(
+                            key="youtube_ws",
+                            label="YouTube WS",
+                            old_display="ws-disorder2",
+                            new_display="ws-fake",
+                            apply_fn=lambda: (call_order.append("youtube_ws") or True, "YT set"),
+                        )
+                    )
+                    fake_status = bk.ZapretStatus(
+                        zapret_dir=str(zdir),
+                        zapret_dir_valid=True,
+                        local_version="2.0.0",
+                        is_admin=True,
+                        zapret_service_state="RUNNING",
+                        windivert_state="RUNNING",
+                        active_strategy="general (ALT11)",
+                    )
+                    with (
+                        mock.patch.object(win, "_ensure_admin_ui", return_value=True),
+                        mock.patch.object(win, "_run_async", side_effect=_fake_run_async),
+                        mock.patch.object(bk, "get_status", return_value=fake_status),
+                        mock.patch.object(
+                            bk,
+                            "install_service",
+                            side_effect=lambda _z, b: (call_order.append(f"install:{b}") or True, "Installed"),
+                        ) as m_inst2,
+                        mock.patch.object(bk, "restart_service") as m_rest2,
+                        mock.patch.object(win, "refresh_all"),
+                    ):
+                        win._on_apply_pending_changes()
+                    self.assertEqual(call_order, ["youtube_ws", "install:general (ALT11).bat"])
+                    self.assertEqual(m_inst2.call_count, 1)
+                    m_rest2.assert_not_called()
+
                     # Clean close
                     win._timer.stop()
                     win._pulse_timer.stop()

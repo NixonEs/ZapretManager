@@ -82,7 +82,9 @@ def _compute_blocked_cidrs(server_nets: list) -> str:
 
 
 def _run_netsh(args: list[str]) -> subprocess.CompletedProcess:
-    cmd = ["netsh.exe", "advfirewall", "firewall", *args]
+    from . import backend as bk
+
+    cmd = [bk._system_exe("netsh.exe"), "advfirewall", "firewall", *args]
     kwargs: dict = dict(capture_output=True, text=True, check=False)
     if _CREATE_NO_WINDOW:
         kwargs["creationflags"] = _CREATE_NO_WINDOW
@@ -107,13 +109,14 @@ def _delete_rule(name: str) -> subprocess.CompletedProcess:
     return _run_netsh(["delete", "rule", f"name={name}"])
 
 
-def disable_killswitch() -> tuple[bool, str]:
-    """Idempotently remove all known ZapretManager_KillSwitch_* firewall rules."""
+def disable_killswitch(full_sweep: bool = True) -> tuple[bool, str]:
+    """Idempotently remove ZapretManager_KillSwitch_* firewall rules."""
     names = list(_STATIC_RULES) + sorted(_known_server_rules)
-    for i in range(_MAX_TRACKED_SERVERS):
-        rn = f"{_RULE_SERVER_PREFIX}{i}"
-        if rn not in names:
-            names.append(rn)
+    if full_sweep:
+        for i in range(_MAX_TRACKED_SERVERS):
+            rn = f"{_RULE_SERVER_PREFIX}{i}"
+            if rn not in names:
+                names.append(rn)
     for name in names:
         proc = _delete_rule(name)
         if proc.returncode != 0 and _is_elevation_error(proc):
@@ -149,7 +152,14 @@ def enable_killswitch(
     except ValueError as exc:
         return False, str(exc)
 
-    ok_del, del_msg = disable_killswitch()
+    if not server_nets:
+        return (
+            False,
+            "Не удалось определить IP VPN-сервера для Kill Switch — блокировка отменена, "
+            "чтобы не потерять доступ в сеть.",
+        )
+
+    ok_del, del_msg = disable_killswitch(full_sweep=False)
     if not ok_del:
         return False, del_msg
 

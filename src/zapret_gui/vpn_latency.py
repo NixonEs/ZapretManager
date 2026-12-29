@@ -73,8 +73,10 @@ def _probe_udp_icmp(host: str, port: int, timeout: float) -> Optional[int]:
         ip_obj = ipaddress.ip_address(raw_ip)
     except ValueError:
         return None
+    from . import backend as bk
+
     timeout_ms = max(200, int(round(timeout * 1000)))
-    cmd = ["ping.exe", "-n", "1", "-w", str(timeout_ms), str(ip_obj)]
+    cmd = [bk._system_exe("ping.exe"), "-n", "1", "-w", str(timeout_ms), str(ip_obj)]
     kwargs: dict = dict(capture_output=True, text=True, check=False, timeout=timeout + 1.5)
     if _CREATE_NO_WINDOW:
         kwargs["creationflags"] = _CREATE_NO_WINDOW

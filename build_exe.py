@@ -372,6 +372,14 @@ def sync_app_dir(src_dir: Path, dst_dir: Path) -> tuple[bool, list[str]]:
                 except PermissionError:
                     skipped.append((Path(subname) / rel).as_posix())
 
+    for stale_name in ("app_config.json", "strategy_history.json"):
+        stale_path = dst_dir / stale_name
+        if stale_path.exists():
+            try:
+                stale_path.unlink()
+            except OSError:
+                pass
+
     return True, skipped
 
 
