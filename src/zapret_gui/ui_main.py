@@ -3402,18 +3402,61 @@ class MainWindow(QMainWindow):
         )
 
     def _on_launch_ps1(self) -> None:
-        def _done(res: tuple[bool, str]) -> None:
-            ok, msg = res
+        if not self._ensure_admin_ui():
+            return
+        st = bk.get_status(self.cfg.zapret_dir)
+        installed = st.zapret_service_state != "NOT_INSTALLED"
+        prev_bat = f"{st.active_strategy}.bat" if (installed and st.active_strategy) else ""
+        if installed:
+            cur_note = f" (текущая стратегия: «{st.active_strategy}»)" if st.active_strategy else ""
+            prompt = (
+                "Для запуска полного теста стратегий (test zapret.ps1) требуется временно удалить "
+                "установленную службу zapret.\n\n"
+                "ZapretManager выполнит всё автоматически:\n"
+                f"1. Временно удалит службу zapret{cur_note}, не выгружая драйвер WinDivert.\n"
+                "2. Откроет окно полного теста PowerShell и дождётся его завершения.\n"
+                "3. Автоматически установит лучшую найденную стратегию "
+                "(или вернёт прежнюю, если тест отменить или закрыть раньше времени).\n\n"
+                "Продолжить?"
+            )
+        else:
+            prompt = (
+                "Откроется окно полного теста стратегий PowerShell (test zapret.ps1).\n\n"
+                "После его завершения ZapretManager автоматически установит "
+                "лучшую найденную стратегию.\n\n"
+                "Продолжить?"
+            )
+
+        ans = QMessageBox.question(
+            self,
+            "Полный тест стратегий (PowerShell)",
+            prompt,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+
+        self.log("Подготовка полного теста PowerShell (временное удаление службы zapret)...")
+
+        def _done(res: tuple[bool, Optional[str], str]) -> None:
+            ok, installed_bat, msg = res
             self.log(msg)
+            self.show_toast(msg, "ok" if ok else "warn", 5000)
             if not ok:
                 QMessageBox.warning(self, "PowerShell тест", msg)
+            if installed_bat:
+                self.pending_changes.remove("strategy")
+            self.refresh_all()
 
         self._run_async(
-            bk.launch_ps1_tests,
+            bk.run_ps1_tests_and_reinstall,
             _done,
             self.cfg.zapret_dir,
+            prev_bat,
+            True,
             busy_btn=self.btn_ps1,
-            busy_text="Запуск...",
+            busy_text="Тест в PowerShell...",
         )
 
     def _apply_app_release_info(self, rel: bk.AppReleaseInfo, silent: bool) -> None:

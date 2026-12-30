@@ -412,5 +412,121 @@ class TestV320Integration(unittest.TestCase):
                     app.processEvents()
 
 
+class TestPs1Orchestration(unittest.TestCase):
+    def test_parse_ps1_best_strategy(self) -> None:
+        available = ["general.bat", "general (ALT11).bat", "general (FAKE TLS AUTO ALT3).bat"]
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+
+            ok_file = tdir / "ok.txt"
+            ok_file.write_text("=== ANALYTICS ===\nBest strategy: general (ALT11).bat\n", encoding="utf-8")
+            self.assertEqual(bk.parse_ps1_best_strategy(ok_file, available), "general (ALT11).bat")
+
+            ci_file = tdir / "ci.txt"
+            ci_file.write_text("best strategy: GENERAL (alt11).bat\n", encoding="utf-8")
+            self.assertEqual(bk.parse_ps1_best_strategy(ci_file, available), "general (ALT11).bat")
+
+            for bad_content in (
+                "Best strategy: \n",
+                "Best strategy: None\n",
+                "Best strategy: null\n",
+                "Best strategy: ..\\evil.bat\n",
+                "Best strategy: unknown.bat\n",
+                "No winner line here\n",
+            ):
+                bad_file = tdir / "bad.txt"
+                bad_file.write_text(bad_content, encoding="utf-8")
+                self.assertIsNone(bk.parse_ps1_best_strategy(bad_file, available), bad_content)
+
+    def test_find_new_ps1_result_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            res_dir = run_dir / "utils" / "test results"
+            res_dir.mkdir(parents=True)
+            old_file = res_dir / "test_results_2026-01-01_00-00-00.txt"
+            old_file.write_text("old", encoding="utf-8")
+            os.utime(old_file, (1000, 1000))
+
+            before = {old_file.name}
+            self.assertIsNone(bk.find_new_ps1_result_file(run_dir, before, 2000.0))
+
+            new1 = res_dir / "test_results_2026-12-30_14-00-00.txt"
+            new1.write_text("new1", encoding="utf-8")
+            os.utime(new1, (2010, 2010))
+            new2 = res_dir / "test_results_2026-12-30_14-05-00.txt"
+            new2.write_text("new2", encoding="utf-8")
+            os.utime(new2, (2020, 2020))
+
+            found = bk.find_new_ps1_result_file(run_dir, before, 2000.0)
+            self.assertEqual(found, new2)
+
+    def test_run_ps1_tests_and_reinstall_flows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            zdir = Path(tmp)
+            (zdir / "bin").mkdir()
+            (zdir / "bin" / "winws2.exe").write_bytes(b"mz")
+            (zdir / "lists").mkdir()
+            (zdir / "utils" / "test results").mkdir(parents=True)
+            (zdir / "service.bat").write_text('set "LOCAL_VERSION=2.0.0"\n', encoding="utf-8")
+            (zdir / "general.bat").write_text("@echo off\n", encoding="utf-8")
+            (zdir / "general (ALT11).bat").write_text("@echo off\n", encoding="utf-8")
+            (zdir / "utils" / "test zapret.ps1").write_text("Write-Host ok\n", encoding="utf-8")
+
+            # Not admin -> error
+            with mock.patch.object(bk, "is_admin", return_value=False):
+                ok, bat, msg = bk.run_ps1_tests_and_reinstall(str(zdir))
+                self.assertFalse(ok)
+                self.assertIsNone(bat)
+                self.assertIn("администратор", msg.lower())
+
+            # Winner written during test -> remove service once, wait, install best
+            class _FakeProcWriteWinner:
+                def __init__(self, *args, **kwargs) -> None:
+                    self.waited = False
+
+                def wait(self) -> int:
+                    out = zdir / "utils" / "test results" / "test_results_2026-12-30_14-50-00.txt"
+                    out.write_text("Best strategy: general (ALT11).bat\n", encoding="utf-8")
+                    self.waited = True
+                    return 0
+
+            with (
+                mock.patch.object(bk, "is_admin", return_value=True),
+                mock.patch.object(bk, "_is_system_service_dir", return_value=True),
+                mock.patch.object(bk, "query_service_state", return_value="RUNNING"),
+                mock.patch.object(bk, "_remove_zapret_service_only", return_value=(True, "removed")) as m_rm,
+                mock.patch.object(bk.subprocess, "Popen", side_effect=_FakeProcWriteWinner),
+                mock.patch.object(bk, "install_service", return_value=(True, "Installed")) as m_inst,
+            ):
+                ok, bat, msg = bk.run_ps1_tests_and_reinstall(str(zdir), previous_strategy="general.bat")
+                self.assertTrue(ok)
+                self.assertEqual(bat, "general (ALT11).bat")
+                self.assertIn("general (ALT11)", msg)
+                m_rm.assert_called_once()
+                m_inst.assert_called_once_with(str(zdir), "general (ALT11).bat")
+
+            # No report written (user closed early) -> restore previous strategy
+            class _FakeProcCancelled:
+                def __init__(self, *args, **kwargs) -> None:
+                    pass
+
+                def wait(self) -> int:
+                    return 1
+
+            with (
+                mock.patch.object(bk, "is_admin", return_value=True),
+                mock.patch.object(bk, "_is_system_service_dir", return_value=True),
+                mock.patch.object(bk, "query_service_state", return_value="RUNNING"),
+                mock.patch.object(bk, "_remove_zapret_service_only", return_value=(True, "removed")),
+                mock.patch.object(bk.subprocess, "Popen", side_effect=_FakeProcCancelled),
+                mock.patch.object(bk, "install_service", return_value=(True, "Restored")) as m_inst2,
+            ):
+                ok, bat, msg = bk.run_ps1_tests_and_reinstall(str(zdir), previous_strategy="general.bat")
+                self.assertTrue(ok)
+                self.assertEqual(bat, "general.bat")
+                self.assertIn("восстановлена", msg)
+                m_inst2.assert_called_once_with(str(zdir), "general.bat")
+
+
 if __name__ == "__main__":
     unittest.main()

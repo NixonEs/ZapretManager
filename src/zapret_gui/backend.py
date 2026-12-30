@@ -2611,6 +2611,172 @@ def run_quick_connectivity_test(zdir: str) -> list[ConnectivityResult]:
     return results
 
 
+def _remove_zapret_service_only() -> tuple[bool, str]:
+    """Stop zapret service and delete only the zapret service entry, keeping WinDivert resident."""
+    with _SERVICE_LOCK:
+        if query_service_state("zapret") == "NOT_INSTALLED":
+            return True, "Служба zapret не была установлена."
+        _stop_zapret_for_mutation(stop_drivers=False)
+        rc, out, err = _run_cmd(["sc.exe", "delete", "zapret"], timeout=10, encoding="oem")
+        if rc != 0:
+            combined = f"{out}\n{err}".lower()
+            if "1060" not in combined and "does not exist" not in combined and "не установлена" not in combined:
+                return False, f"Не удалось удалить службу zapret перед тестом: {err or out}"
+        final_state = _wait_service_state("zapret", ("NOT_INSTALLED",), timeout_sec=6.0)
+        if final_state != "NOT_INSTALLED":
+            return False, f"Служба zapret не перешла в состояние NOT_INSTALLED (текущее: {final_state})."
+        return True, "Служба zapret временно удалена для теста."
+
+
+def parse_ps1_best_strategy(result_file: Path, available_strategies: list[str]) -> Optional[str]:
+    """Extract and validate 'Best strategy: <file.bat>' strictly against available_strategies."""
+    if not result_file.is_file() or not available_strategies:
+        return None
+    try:
+        text = result_file.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+
+    candidate = ""
+    for line in text.splitlines():
+        m = re.match(r"^\s*Best strategy:\s*(.+?)\s*$", line, re.IGNORECASE)
+        if m:
+            candidate = m.group(1).strip()
+
+    if not candidate or candidate.lower() in ("none", "null", "n/a", "-"):
+        return None
+    if any(sep in candidate for sep in ("/", "\\", "..")):
+        return None
+
+    exact = {s: s for s in available_strategies}
+    if candidate in exact:
+        return exact[candidate]
+    lower_map = {s.lower(): s for s in available_strategies}
+    return lower_map.get(candidate.lower())
+
+
+def find_new_ps1_result_file(
+    run_dir: Path,
+    before_files: set[str] | dict[str, float],
+    started_ts: float,
+) -> Optional[Path]:
+    """Return the newest test_results_*.txt created or modified during the current test run."""
+    results_dir = run_dir / "utils" / "test results"
+    if not results_dir.is_dir():
+        return None
+    candidates: list[tuple[float, Path]] = []
+    is_map = isinstance(before_files, dict)
+    for p in results_dir.glob("test_results_*.txt"):
+        if not p.is_file():
+            continue
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            continue
+        if is_map:
+            prev_mtime = before_files.get(p.name)
+            is_new = (prev_mtime is None) or (mtime > prev_mtime)
+        else:
+            is_new = (p.name not in before_files) or (mtime >= started_ts - 1.0)
+        if is_new:
+            candidates.append((mtime, p))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def run_ps1_tests_and_reinstall(
+    zdir: str,
+    previous_strategy: str = "",
+    auto_install_best: bool = True,
+) -> tuple[bool, Optional[str], str]:
+    """Temporarily remove zapret service, run test zapret.ps1, then install best (or restore previous) strategy."""
+    if not is_admin():
+        return False, None, "Для полного теста стратегий PowerShell нужны права администратора."
+    if not validate_zapret_dir(zdir):
+        return False, None, "Указана некорректная папка Zapret 2.0.0."
+
+    run_dir = zdir
+    if not _is_system_service_dir(zdir):
+        ok_sync, safe_zdir, err_sync = sync_zapret_to_system_service_dir(zdir)
+        if not ok_sync:
+            return False, None, err_sync
+        run_dir = safe_zdir
+
+    ps_script = Path(run_dir) / "utils" / "test zapret.ps1"
+    if not ps_script.is_file():
+        return False, None, f"Скрипт тестов не найден: {ps_script}"
+
+    available = list_strategies(zdir)
+    prev_bat = ""
+    if previous_strategy and previous_strategy in available:
+        prev_bat = previous_strategy
+    else:
+        active_stem, _ = get_service_registry_info()
+        if active_stem:
+            cand = active_stem if active_stem.lower().endswith(".bat") else f"{active_stem}.bat"
+            if cand in available:
+                prev_bat = cand
+
+    if query_service_state("zapret") != "NOT_INSTALLED":
+        ok_rm, err_rm = _remove_zapret_service_only()
+        if not ok_rm:
+            return False, None, err_rm
+
+    results_dir = Path(run_dir) / "utils" / "test results"
+    before_files: dict[str, float] = {}
+    if results_dir.is_dir():
+        for p in results_dir.glob("test_results_*.txt"):
+            if p.is_file():
+                try:
+                    before_files[p.name] = p.stat().st_mtime
+                except OSError:
+                    continue
+    started_ts = time.time()
+
+    creationflags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010) if sys.platform == "win32" else 0
+    try:
+        proc = subprocess.Popen(
+            [
+                _system_exe("powershell.exe"),
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(ps_script),
+            ],
+            cwd=run_dir,
+            creationflags=creationflags,
+        )
+    except OSError as exc:
+        if prev_bat:
+            ok_r, msg_r = install_service(zdir, prev_bat)
+            return False, prev_bat if ok_r else None, f"Не удалось запустить PowerShell: {exc}. {msg_r}"
+        return False, None, f"Не удалось запустить PowerShell: {exc}"
+
+    proc.wait()
+
+    result_file = find_new_ps1_result_file(Path(run_dir), before_files, started_ts)
+    best_bat = parse_ps1_best_strategy(result_file, available) if result_file is not None else None
+
+    if best_bat and auto_install_best:
+        ok_i, msg_i = install_service(zdir, best_bat)
+        return (
+            ok_i,
+            best_bat if ok_i else None,
+            f"Полный тест завершён. Лучшая стратегия: «{Path(best_bat).stem}». {msg_i}",
+        )
+    if prev_bat:
+        ok_r, msg_r = install_service(zdir, prev_bat)
+        return (
+            ok_r,
+            prev_bat if ok_r else None,
+            f"Тест завершён без выбора новой стратегии — восстановлена прежняя («{Path(prev_bat).stem}»). {msg_r}",
+        )
+    return True, None, "Окно полного теста PowerShell закрыто. Новый отчёт с лучшей стратегией не найден."
+
+
 def launch_ps1_tests(zdir: str) -> tuple[bool, str]:
     run_dir = zdir
     if is_admin() and not _is_system_service_dir(zdir):
