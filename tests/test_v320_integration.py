@@ -27,7 +27,7 @@ from zapret_gui import windivert_guard
 
 class TestV320Integration(unittest.TestCase):
     def test_app_version_bumped(self) -> None:
-        self.assertEqual(APP_VERSION, "3.2.0")
+        self.assertEqual(APP_VERSION, "3.2.1")
 
     def test_help_and_i18n_contain_v320_entries(self) -> None:
         titles = [t for t, _ in hc.HELP_SECTIONS]
@@ -176,6 +176,7 @@ class TestV320Integration(unittest.TestCase):
                 ok_en, _ = tg.enable_lan_mode(
                     {"host": "127.0.0.1", "port": 1443, "secret": secret, "dc_ip": []},
                     config_path=cfg_path,
+                    restart_if_running=False,
                 )
                 self.assertTrue(ok_en)
                 self.assertEqual(tg.load_tg_config(cfg_path)["host"], "0.0.0.0")
@@ -184,6 +185,7 @@ class TestV320Integration(unittest.TestCase):
                 ok_dis, _ = tg.disable_lan_mode(
                     {"host": "0.0.0.0", "port": 1443, "secret": secret, "dc_ip": []},
                     config_path=cfg_path,
+                    restart_if_running=False,
                 )
                 self.assertTrue(ok_dis)
                 self.assertEqual(tg.load_tg_config(cfg_path)["host"], "127.0.0.1")

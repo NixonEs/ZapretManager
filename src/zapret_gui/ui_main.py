@@ -3772,7 +3772,8 @@ class MainWindow(QMainWindow):
     def _on_tg_save_config(self, and_restart: bool) -> None:
         form = self._collect_tg_form()
         host_val = str(form.get("host", "")).strip()
-        if tg.is_non_loopback_host(host_val):
+        lan_expected = self.chk_tg_lan.isChecked() and host_val in ("0.0.0.0", "::", "::0")
+        if tg.is_non_loopback_host(host_val) and not lan_expected:
             ans = QMessageBox.warning(
                 self,
                 "Внешний адрес TG WS Proxy",
@@ -3789,6 +3790,14 @@ class MainWindow(QMainWindow):
         if not ok:
             QMessageBox.warning(self, "Настройки TG WS Proxy", msg)
             return
+        if self.chk_tg_lan.isChecked() or host_val in ("0.0.0.0", "::", "::0"):
+            try:
+                ok_fw, msg_fw = tg_lan.ensure_tg_firewall_rule(int(form["port"]))
+                self.log(msg_fw)
+                if not ok_fw:
+                    self.show_toast(msg_fw, "warn", 5000)
+            except (TypeError, ValueError):
+                pass
         ok_as, msg_as = tg.set_tg_autostart(self.chk_tg_autostart.isChecked(), self.cfg.tg_proxy_exe)
         if not ok_as:
             self.log(msg_as)
@@ -3816,17 +3825,23 @@ class MainWindow(QMainWindow):
         if self._loading_tg_form:
             return
         form = self._collect_tg_form()
-        if enabled:
-            self.edit_tg_host.setText("0.0.0.0")
-            form["host"] = "0.0.0.0"
-            ok, msg = tg.enable_lan_mode(form)
-        else:
-            self.edit_tg_host.setText("127.0.0.1")
-            form["host"] = "127.0.0.1"
-            ok, msg = tg.disable_lan_mode(form)
-        self.log(msg)
-        self.show_toast(msg, "ok" if ok else "warn", 5000)
-        self._refresh_tg_status_only()
+        target_host = "0.0.0.0" if enabled else "127.0.0.1"
+        self.edit_tg_host.setText(target_host)
+        form["host"] = target_host
+        tg_exe = self.cfg.tg_proxy_exe
+
+        def _task() -> tuple[bool, str]:
+            if enabled:
+                return tg.enable_lan_mode(form, exe_path=tg_exe, restart_if_running=True)
+            return tg.disable_lan_mode(form, exe_path=tg_exe, restart_if_running=True)
+
+        def _done(res: tuple[bool, str]) -> None:
+            ok, msg = res
+            self.log(msg)
+            self.show_toast(msg, "ok" if ok else "warn", 5000)
+            self._refresh_tg_tab()
+
+        self._run_async(_task, _done, busy_text="Применение LAN...")
 
     def _on_tg_open_qr_dialog(self) -> None:
         tcfg = tg.load_tg_config()

@@ -226,6 +226,8 @@ def get_lan_proxy_url(cfg: dict[str, Any], lan_ip: Optional[str] = None) -> tupl
 def enable_lan_mode(
     cfg: dict[str, Any],
     config_path: Path = TG_CONFIG_FILE,
+    exe_path: str = "",
+    restart_if_running: bool = True,
 ) -> tuple[bool, str]:
     from . import tg_lan
 
@@ -236,14 +238,33 @@ def enable_lan_mode(
         return False, msg_cfg
     port = _clamp_int(updated.get("port"), 1443, 1, 65535)
     ok_fw, msg_fw = tg_lan.ensure_tg_firewall_rule(port)
-    if ok_fw:
-        return True, f"Раздача по Wi-Fi (0.0.0.0:{port}) включена. {msg_fw}"
-    return False, f"Режим 0.0.0.0:{port} сохранён, но правило Брандмауэра не добавлено: {msg_fw}"
+
+    restart_note = ""
+    ok_restart = True
+    if restart_if_running:
+        pids_info = get_tg_pids()
+        if pids_info:
+            running_exe = next((p_exe for _, p_exe in pids_info if p_exe), "")
+            target_exe = exe_path or running_exe
+            if target_exe and Path(target_exe).is_file():
+                ok_restart, msg_r = restart_tg_proxy(target_exe)
+                restart_note = f" {msg_r}"
+            else:
+                ok_restart = False
+                restart_note = " Перезапустите TG WS Proxy вручную, чтобы применить 0.0.0.0."
+
+    if ok_fw and ok_restart:
+        return True, f"Раздача по Wi-Fi (0.0.0.0:{port}) включена. {msg_fw}{restart_note}"
+    if not ok_fw:
+        return False, f"Режим 0.0.0.0:{port} сохранён, но правило Брандмауэра не добавлено: {msg_fw}{restart_note}"
+    return False, f"Режим 0.0.0.0:{port} сохранён, правило добавлено, но перезапуск не удался:{restart_note}"
 
 
 def disable_lan_mode(
     cfg: dict[str, Any],
     config_path: Path = TG_CONFIG_FILE,
+    exe_path: str = "",
+    restart_if_running: bool = True,
 ) -> tuple[bool, str]:
     from . import tg_lan
 
@@ -253,9 +274,26 @@ def disable_lan_mode(
     if not ok_cfg:
         return False, msg_cfg
     ok_fw, msg_fw = tg_lan.remove_tg_firewall_rule()
-    if ok_fw:
-        return True, f"Раздача по Wi-Fi отключена (127.0.0.1). {msg_fw}"
-    return False, f"Режим 127.0.0.1 сохранён, но правило Брандмауэра не удалено: {msg_fw}"
+
+    restart_note = ""
+    ok_restart = True
+    if restart_if_running:
+        pids_info = get_tg_pids()
+        if pids_info:
+            running_exe = next((p_exe for _, p_exe in pids_info if p_exe), "")
+            target_exe = exe_path or running_exe
+            if target_exe and Path(target_exe).is_file():
+                ok_restart, msg_r = restart_tg_proxy(target_exe)
+                restart_note = f" {msg_r}"
+            else:
+                ok_restart = False
+                restart_note = " Перезапустите TG WS Proxy вручную, чтобы применить 127.0.0.1."
+
+    if ok_fw and ok_restart:
+        return True, f"Раздача по Wi-Fi отключена (127.0.0.1). {msg_fw}{restart_note}"
+    if not ok_fw:
+        return False, f"Режим 127.0.0.1 сохранён, но правило Брандмауэра не удалено: {msg_fw}{restart_note}"
+    return False, f"Режим 127.0.0.1 сохранён, но перезапуск не удался:{restart_note}"
 
 
 class _STARTUPINFOW(ctypes.Structure):
@@ -491,6 +529,42 @@ def get_tg_pids() -> list[tuple[int, str]]:
     return found
 
 
+def get_tg_listening_addresses(pids: list[int], port: int) -> Optional[list[str]]:
+    """Passively inspect TCP LISTEN sockets for TG Proxy PIDs without opening connections.
+
+    Returns bound IP list if at least one process was inspectable, or None on AccessDenied.
+    """
+    if not pids:
+        return []
+    target_port = int(port)
+    bound: list[str] = []
+    inspected_any = False
+    denied_any = False
+    for pid in pids:
+        try:
+            proc = psutil.Process(pid)
+            conns = proc.net_connections(kind="tcp")
+            inspected_any = True
+            for conn in conns:
+                if (
+                    conn.status == psutil.CONN_LISTEN
+                    and conn.laddr
+                    and int(conn.laddr.port) == target_port
+                ):
+                    ip_str = str(conn.laddr.ip or "")
+                    if ip_str and ip_str not in bound:
+                        bound.append(ip_str)
+        except psutil.NoSuchProcess:
+            continue
+        except (psutil.AccessDenied, OSError):
+            denied_any = True
+    if not inspected_any and denied_any:
+        return None
+    if denied_any and not bound:
+        return None
+    return bound
+
+
 def check_port_listening(host: str, port: int) -> bool:
     target_host = "127.0.0.1" if host in ("0.0.0.0", "::", "::0", "") else host
     try:
@@ -608,7 +682,11 @@ def get_tg_status(exe_path: str) -> TgProxyStatus:
     cfg = load_tg_config()
     host = str(cfg.get("host") or "127.0.0.1").strip() or "127.0.0.1"
     port = _clamp_int(cfg.get("port"), 1443, 1, 65535)
-    port_open = check_port_listening(host, port) if pids else False
+    if pids:
+        bound = get_tg_listening_addresses(pids, port)
+        port_open = len(bound) > 0 if bound is not None else check_port_listening(host, port)
+    else:
+        port_open = False
     autostart, _ = get_tg_autostart()
     stats = parse_latest_stats()
 

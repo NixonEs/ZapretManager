@@ -317,7 +317,8 @@ class TestTgLanHelpers(unittest.TestCase):
                 "action=allow",
                 "protocol=TCP",
                 "localport=1443",
-                "profile=private",
+                "remoteip=localsubnet",
+                "profile=private,public",
             ],
         )
         self.assertEqual(add_call.kwargs.get("creationflags"), tg_lan.bk.CREATE_NO_WINDOW)
@@ -379,6 +380,58 @@ class TestTgLanHelpers(unittest.TestCase):
             self.assertEqual(called_ports, [1443])
             self.assertIn("Opened 1443", dlg.lbl_fw_status.text())
             dlg.close()
+
+    def test_get_local_lan_ips_excludes_virtual_adapters_when_physical_present(self) -> None:
+        fake_addrs = {
+            "vEthernet (WSL (Hyper-V firewall))": [SimpleNamespace(family=socket.AF_INET, address="192.168.64.1")],
+            "vgate0": [SimpleNamespace(family=socket.AF_INET, address="172.30.231.248")],
+            "Ethernet": [SimpleNamespace(family=socket.AF_INET, address="192.168.31.248")],
+            "Беспроводная сеть 2": [SimpleNamespace(family=socket.AF_INET, address="192.168.31.204")],
+        }
+        fake_stats = {k: SimpleNamespace(isup=True) for k in fake_addrs}
+        with (
+            patch.object(tg_lan.psutil, "net_if_addrs", return_value=fake_addrs),
+            patch.object(tg_lan.psutil, "net_if_stats", return_value=fake_stats),
+            patch.object(tg_lan, "_detect_primary_outbound_ip", return_value="192.168.31.248"),
+        ):
+            ips = tg_lan.get_local_lan_ips()
+        self.assertEqual(ips, ["192.168.31.248", "192.168.31.204"])
+
+    def test_enable_lan_mode_restarts_running_proxy_and_passive_listen_check(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from zapret_gui import tg_proxy as tg
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            cfg_path = tdir / "config.json"
+            exe_path = tdir / "TgWsProxy_windows.exe"
+            exe_path.write_bytes(b"MZ")
+            cfg = {"port": 1080, "secret": "0123456789abcdef0123456789abcdef"}
+            with (
+                patch.object(tg_lan, "ensure_tg_firewall_rule", return_value=(True, "FW OK")),
+                patch.object(tg, "get_tg_pids", return_value=[(1234, str(exe_path))]),
+                patch.object(tg, "restart_tg_proxy", return_value=(True, "Restarted")) as m_rest,
+            ):
+                ok, msg = tg.enable_lan_mode(
+                    cfg,
+                    config_path=cfg_path,
+                    exe_path=str(exe_path),
+                    restart_if_running=True,
+                )
+            self.assertTrue(ok, msg)
+            self.assertIn("0.0.0.0:1080", msg)
+            self.assertIn("Restarted", msg)
+            m_rest.assert_called_once_with(str(exe_path))
+
+        fake_conn = SimpleNamespace(
+            status=tg.psutil.CONN_LISTEN,
+            laddr=SimpleNamespace(ip="127.0.0.1", port=1080),
+        )
+        fake_proc = SimpleNamespace(net_connections=lambda kind="tcp": [fake_conn])
+        with patch.object(tg.psutil, "Process", return_value=fake_proc):
+            bound = tg.get_tg_listening_addresses([1234], 1080)
+        self.assertEqual(bound, ["127.0.0.1"])
 
 
 if __name__ == "__main__":

@@ -27,6 +27,24 @@ from .qr_code import render_qr_pixmap
 
 FIREWALL_RULE_NAME = "ZapretManager TG Proxy LAN"
 _TUN_SUBNET = ipaddress.IPv4Network("172.29.252.0/24")
+_VIRTUAL_IFACE_TOKENS = (
+    "vethernet",
+    "wsl",
+    "hyper-v",
+    "docker",
+    "vmware",
+    "virtualbox",
+    "vbox",
+    "vgate",
+    "wintun",
+    "wireguard",
+    "amnezia",
+    "tailscale",
+    "zerotier",
+    "radmin",
+    "hamachi",
+    "openvpn",
+)
 _UNSAFE_URL_CHARS = re.compile(r"[\s\"'\r\n\x00&?#]")
 
 
@@ -52,11 +70,14 @@ def get_local_lan_ips() -> list[str]:
     except Exception:
         stats = {}
 
-    found: list[str] = []
+    found_physical: list[str] = []
+    found_virtual: list[str] = []
     seen: set[str] = set()
     for iface, addrs in (psutil.net_if_addrs() or {}).items():
         if iface in stats and not getattr(stats[iface], "isup", True):
             continue
+        low_iface = str(iface or "").lower()
+        is_virtual = any(tok in low_iface for tok in _VIRTUAL_IFACE_TOKENS)
         for snic in addrs:
             if getattr(snic, "family", None) != socket.AF_INET:
                 continue
@@ -74,8 +95,12 @@ def get_local_lan_ips() -> list[str]:
             if ip in _TUN_SUBNET:
                 continue
             seen.add(raw_addr)
-            found.append(raw_addr)
+            if is_virtual:
+                found_virtual.append(raw_addr)
+            else:
+                found_physical.append(raw_addr)
 
+    found = found_physical if found_physical else found_virtual
     primary = _detect_primary_outbound_ip()
     if primary and primary in found:
         found.remove(primary)
@@ -169,7 +194,8 @@ def ensure_tg_firewall_rule(port: int) -> tuple[bool, str]:
                 "action=allow",
                 "protocol=TCP",
                 f"localport={valid_port}",
-                "profile=private",
+                "remoteip=localsubnet",
+                "profile=private,public",
             ]
         )
     except subprocess.TimeoutExpired:
@@ -180,7 +206,7 @@ def ensure_tg_firewall_rule(port: int) -> tuple[bool, str]:
     if rc == 0:
         return True, (
             f"Правило «{FIREWALL_RULE_NAME}» добавлено: "
-            f"входящий TCP {valid_port} (частная сеть)."
+            f"входящий TCP {valid_port} (только локальная подсеть)."
         )
     detail = err or out or f"код {rc}"
     return False, f"Не удалось добавить правило Брандмауэра Windows: {detail}"
@@ -419,7 +445,7 @@ class TgLanQrDialog(QDialog):
         lay.addLayout(action_row)
 
         self.lbl_fw_status = QLabel(
-            f"Порт TCP {self._port} (частная сеть, правило «{FIREWALL_RULE_NAME}»)."
+            f"Порт TCP {self._port} (локальная подсеть, правило «{FIREWALL_RULE_NAME}»)."
             if can_fw
             else "Для открытия порта в Брандмауэре Windows требуются права администратора."
         )
