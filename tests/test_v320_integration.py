@@ -292,6 +292,22 @@ class TestV320Integration(unittest.TestCase):
                     self.assertEqual(saved["adblock_whitelist"], ["bank.ru", "gosuslugi.ru"])
                     self.assertTrue(saved["kill_switch"])
 
+                    # VPN home toggle button color state transitions
+                    vp.connecting = False
+                    vp.awg = ""
+                    vp.sync()
+                    self.assertEqual(win.btn_home_vpn.objectName(), "PrimaryBtn")
+                    vp.connecting = True
+                    vp.sync()
+                    self.assertEqual(win.btn_home_vpn.objectName(), "WarnBtn")
+                    vp.connecting = False
+                    vp.awg = "test"
+                    vp.sync()
+                    self.assertEqual(win.btn_home_vpn.objectName(), "DangerSolidBtn")
+                    vp.awg = ""
+                    vp.sync()
+                    self.assertEqual(win.btn_home_vpn.objectName(), "PrimaryBtn")
+
                     # shutdown() must always disable active kill switch
                     vp._killswitch_enabled = True
                     vp.shutdown()

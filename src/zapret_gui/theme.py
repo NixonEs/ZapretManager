@@ -456,6 +456,27 @@ QPushButton#DangerBtn:disabled {
     color: #665258;
 }
 
+QPushButton#DangerSolidBtn {
+    background-color: #DC2626;
+    border: 1px solid #F87171;
+    color: #FFFFFF;
+    font-weight: 700;
+}
+
+QPushButton#DangerSolidBtn:hover {
+    background-color: #EF4444;
+}
+
+QPushButton#DangerSolidBtn:pressed {
+    background-color: #B91C1C;
+}
+
+QPushButton#DangerSolidBtn:disabled {
+    background-color: #3B181A;
+    border-color: #5C2326;
+    color: #9E6E70;
+}
+
 QPushButton#WarnBtn {
     background-color: rgba(245, 158, 11, 0.15);
     border: 1px solid rgba(245, 158, 11, 0.50);

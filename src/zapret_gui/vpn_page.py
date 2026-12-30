@@ -1173,6 +1173,11 @@ class VpnPage(QWidget):
         pending = self.routing_probe or self.connecting
         label = tr("Подключение VPN…" if pending else "Выключить VPN" if running else "Включить VPN")
         self.home.setText(label + " · " + (self.list.currentText() or tr("выберите профиль")))
+        btn_role = "WarnBtn" if pending else ("DangerSolidBtn" if running else "PrimaryBtn")
+        if self.home.objectName() != btn_role:
+            self.home.setObjectName(btn_role)
+            self.home.style().unpolish(self.home)
+            self.home.style().polish(self.home)
         self.owner.vpn_start_progress.setVisible(pending)
         index = self.list.currentIndex()
         self.home.setEnabled(not pending)
