@@ -13,7 +13,7 @@ import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from uuid import uuid4
 
 import psutil
@@ -455,6 +455,12 @@ class VpnPage(QWidget):
                 loaded_data = {}
         self.data = loaded_data
 
+        raw_recent = self.data.get("recent_profiles")
+        self._recent_profile_ids: list[str] = (
+            [str(x) for x in raw_recent if isinstance(x, str) and x][:10]
+            if isinstance(raw_recent, list)
+            else []
+        )
         raw_profiles = self.data.get("profiles")
         self.profiles = raw_profiles if isinstance(raw_profiles, list) else []
         self.data["profiles"] = self.profiles
@@ -901,6 +907,70 @@ class VpnPage(QWidget):
         self.owner.log(msg)
         self.owner.show_toast(msg, "ok" if ok else "warn", 4500)
 
+    def _record_recent_profile(self, profile: dict) -> None:
+        key = str(profile.get("id") or profile.get("name") or "").strip()
+        if not key:
+            return
+        self._recent_profile_ids = [key] + [k for k in self._recent_profile_ids if k != key]
+        self._recent_profile_ids = self._recent_profile_ids[:10]
+        self.data["recent_profiles"] = list(self._recent_profile_ids)
+
+    def current_status_summary(self) -> tuple[bool, bool, str]:
+        running = bool(self.awg or self.proc.state() != QProcess.ProcessState.NotRunning)
+        pending = bool(self.routing_probe or self.connecting)
+        active_idx = (
+            self._running_profile_index
+            if (running and 0 <= self._running_profile_index < len(self.profiles))
+            else self.list.currentIndex()
+        )
+        name = self.profiles[active_idx]["name"] if 0 <= active_idx < len(self.profiles) else ""
+        return (running, pending, name)
+
+    def get_quick_switch_nodes(self, limit: int = 5) -> list[dict[str, Any]]:
+        running = self.is_running()
+        cur_idx = self.list.currentIndex()
+        candidates: list[tuple[tuple[int, int, int, int], dict[str, Any]]] = []
+        for idx, p in enumerate(self.profiles):
+            key = str(p.get("id") or p.get("name") or "")
+            ms = self._latency_map.get(key)
+            recent_pos = self._recent_profile_ids.index(key) if key in self._recent_profile_ids else 999
+            is_active = running and (
+                idx == self._running_profile_index
+                or (self._running_profile_index < 0 and idx == cur_idx)
+            )
+            sort_key = (
+                0 if ms is not None else 1,
+                int(ms) if ms is not None else 999999,
+                recent_pos,
+                idx,
+            )
+            candidates.append(
+                (
+                    sort_key,
+                    {
+                        "index": idx,
+                        "name": str(p.get("name") or ""),
+                        "kind": str(p.get("kind") or ""),
+                        "ms": ms,
+                        "active": is_active,
+                    },
+                )
+            )
+        candidates.sort(key=lambda item: item[0])
+        return [item[1] for item in candidates[: max(0, int(limit))]]
+
+    def select_and_switch_node(self, index: int) -> None:
+        if not (0 <= index < len(self.profiles)) or self.connecting or self.routing_probe:
+            return
+        self.list.setCurrentIndex(index)
+        if self.is_running():
+            if index == self._running_profile_index:
+                self.owner.show_toast("Этот узел VPN уже активен.", "info", 2500)
+                return
+            self.switch_node()
+        else:
+            self.toggle()
+
     def switch_node(self) -> None:
         if self.connecting or self.routing_probe:
             return
@@ -917,6 +987,8 @@ class VpnPage(QWidget):
         if target.get("kind") == "openvpn":
             self.owner.show_toast("Для переключения на OpenVPN сначала остановите текущий VPN.", "warn", 4000)
             return
+        if hasattr(self.owner, "_suppress_watchdog"):
+            self.owner._suppress_watchdog(15.0)
         self._switch_target_profile = target
         pid = self.proc.processId()
         self.status.setText(f"Переключение на «{target['name']}»…")
@@ -1018,6 +1090,8 @@ class VpnPage(QWidget):
                     if reveal:
                         self.profile_tabs.setCurrentIndex(int(is_sub))
         self.update_profile_actions()
+        if hasattr(self.owner, "_sync_tray_menu"):
+            self.owner._sync_tray_menu()
 
     def update_profile_actions(self):
         if not hasattr(self, "sub_refresh"):
@@ -1190,6 +1264,7 @@ class VpnPage(QWidget):
             exclude_networks=self.networks.text(),
             exclude_sites=self.sites.text(),
             active_awg=self.awg,
+            recent_profiles=list(self._recent_profile_ids[:10]),
         )
         atomic_write_text(STORE, json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
         self.sync()
@@ -1209,6 +1284,8 @@ class VpnPage(QWidget):
         self.home.setEnabled(not pending)
         self.active_profile.setText(tr("Выбранный профиль") + " · " + (self.list.currentText() or tr("выберите профиль")))
         self.update_profile_actions()
+        if hasattr(self.owner, "_sync_tray_menu"):
+            self.owner._sync_tray_menu()
         other_list = self.sub_profiles if self.profile_tabs.currentIndex() == 0 else self.file_profiles
         other = other_list.currentItem()
         if other is not None and other.data(Qt.ItemDataRole.UserRole) != index:
@@ -1278,6 +1355,8 @@ class VpnPage(QWidget):
         self.btn_switch_node.setEnabled(can_switch)
         self.btn_check_latency.setEnabled(not pending)
         self.btn_reset_killswitch.setEnabled(True)
+        if hasattr(self.owner, "_sync_tray_menu"):
+            self.owner._sync_tray_menu()
 
     def add(self, profiles, source=""):
         for p in profiles:
@@ -1394,6 +1473,8 @@ class VpnPage(QWidget):
         if self.connecting or self.routing_probe:
             return
         if self.awg:
+            if hasattr(self.owner, "_notify_watchdog_intentional"):
+                self.owner._notify_watchdog_intentional("vpn", False)
             tunnel_name = self.awg
             self.connecting = True
             self.status.setText("Отключается AmneziaWG…")
@@ -1418,6 +1499,8 @@ class VpnPage(QWidget):
             return
 
         if self.proc.state() != QProcess.ProcessState.NotRunning:
+            if hasattr(self.owner, "_notify_watchdog_intentional"):
+                self.owner._notify_watchdog_intentional("vpn", False)
             self._switch_target_profile = None
             pid = self.proc.processId()
             self.proc.terminate()
@@ -1476,6 +1559,9 @@ class VpnPage(QWidget):
         }
 
     def start_profile(self, p, automatic_sites=None):
+        self._record_recent_profile(p)
+        if hasattr(self.owner, "_notify_watchdog_intentional"):
+            self.owner._notify_watchdog_intentional("vpn", True)
         record("vpn_start_requested", **self.diagnostic_state())
         if p["kind"] == "awg" and not sing_box_supports_awg():
             if resolve_amneziawg_exe() is None:

@@ -27,7 +27,7 @@ from zapret_gui import windivert_guard
 
 class TestV320Integration(unittest.TestCase):
     def test_app_version_bumped(self) -> None:
-        self.assertEqual(APP_VERSION, "3.3.1")
+        self.assertEqual(APP_VERSION, "3.4.0")
 
     def test_help_and_i18n_contain_v320_entries(self) -> None:
         titles = [t for t, _ in hc.HELP_SECTIONS]

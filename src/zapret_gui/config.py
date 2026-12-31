@@ -5,7 +5,7 @@ import os
 import re
 import sys
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
@@ -213,6 +213,34 @@ class AppConfig:
     live_metrics_enabled: bool = True
     theme: str = "dark"
     language: str = "ru"
+    watchdog_enabled: bool = False
+    network_profiles_enabled: bool = False
+    network_strategies: dict[str, str] = field(default_factory=dict)
+
+
+def _sanitize_network_strategies(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    cleaned: dict[str, str] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            continue
+        net_key = k.strip()
+        bat_name = v.strip()
+        if not net_key or len(net_key) > 128:
+            continue
+        if (
+            not bat_name
+            or not bat_name.lower().endswith(".bat")
+            or "/" in bat_name
+            or "\\" in bat_name
+            or ".." in bat_name
+            or ":" in bat_name
+            or "\x00" in bat_name
+        ):
+            continue
+        cleaned[net_key] = bat_name
+    return cleaned
 
 
 def _clamp_int(val: Any, default: int, min_val: int, max_val: int) -> int:
@@ -279,6 +307,9 @@ def load_config(path: Path = CONFIG_PATH) -> AppConfig:
             live_metrics_enabled=bool(raw.get("live_metrics_enabled", True)),
             theme=str(raw.get("theme")) if raw.get("theme") in ("dark", "oled", "indigo", "plum") else "dark",
             language=str(raw.get("language")) if raw.get("language") in ("ru", "en", "tt") else "ru",
+            watchdog_enabled=bool(raw.get("watchdog_enabled", False)),
+            network_profiles_enabled=bool(raw.get("network_profiles_enabled", False)),
+            network_strategies=_sanitize_network_strategies(raw.get("network_strategies")),
         )
         changed = False
         if not cfg.zapret_dir or not _is_valid_zapret_dir(Path(cfg.zapret_dir)):

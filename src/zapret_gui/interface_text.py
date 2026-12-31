@@ -116,6 +116,11 @@ ENGLISH = {
     "Вручную (если камера не открывает QR)": "Manual setup (if camera won't open QR)",
     "Проверить": "Recheck",
     "✓ Готово — можно сканировать QR на телефоне": "✓ Ready — scan the QR code on your phone",
+    "Автоматизация: Watchdog и профили сетей": "Automation: Watchdog and network profiles",
+    "Тихий Watchdog (контроль падений и сбоев YouTube/Discord)": "Quiet Watchdog (service crash & YouTube/Discord alerts)",
+    "Привязка стратегии Zapret к Wi-Fi / сети": "Bind Zapret strategy to Wi-Fi / network",
+    "Привязать текущую сеть": "Bind current network",
+    "Быстрая смена узла VPN": "Quick VPN node switch",
 }
 
 TATAR = {
@@ -225,6 +230,11 @@ TATAR = {
     "Вручную (если камера не открывает QR)": "Кулдан көйләү (камера QR ачмаса)",
     "Проверить": "Тикшерү",
     "✓ Готово — можно сканировать QR на телефоне": "✓ Әзер — телефоннан QR-кодны сканерларга була",
+    "Автоматизация: Watchdog и профили сетей": "Автоматлаштыру: Watchdog һәм челтәр профильләре",
+    "Тихий Watchdog (контроль падений и сбоев YouTube/Discord)": "Тын Watchdog (өзелүләрне һәм YouTube/Discord хаталарын күзәтү)",
+    "Привязка стратегии Zapret к Wi-Fi / сети": "Zapret стратегиясен Wi-Fi / челтәргә бәйләү",
+    "Привязать текущую сеть": "Агымдагы челтәрне бәйләү",
+    "Быстрая смена узла VPN": "VPN төенен тиз алмаштыру",
 }
 
 TRANSLATIONS = {"en": ENGLISH, "tt": TATAR}

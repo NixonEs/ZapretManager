@@ -45,6 +45,7 @@ from . import backend as bk
 from . import metrics as mt
 from . import tg_lan
 from . import tg_proxy as tg
+from . import watchdog as wd
 from .config import (
     AppConfig,
     SAFE_SYSTEM_ZAPRET_DIR,
@@ -117,6 +118,17 @@ class MainWindow(QMainWindow):
         self._saved_gf_tcp = "1024-65535"
         self._saved_gf_udp = "1024-65535"
         self.pending_changes = PendingChangeManager(self)
+        self._watchdog = wd.WatchdogMonitor()
+        self._net_tracker = wd.NetworkProfileTracker()
+        self._current_network: Optional[str] = None
+        self._bg_tick_counter = 0
+        self._net_poll_counter = 0
+        self._net_switch_busy = False
+        self._last_zapret_running = False
+        self._last_tg_running = False
+        self._last_active_strategy = ""
+        self._last_strategies: list[str] = []
+        self._watchdog_pending_event: Optional[wd.WatchdogEvent] = None
 
         if app is not None:
             app.setProperty("interface_language", self.cfg.language)
@@ -148,16 +160,16 @@ class MainWindow(QMainWindow):
         self._pulse_timer.timeout.connect(self._on_auto_pulse_tick)
         if self.cfg.live_metrics_enabled:
             self._pulse_timer.start()
-            QTimer.singleShot(1800, self._on_run_pulse_probe)
+            QTimer.singleShot(1800, self, self._on_run_pulse_probe)
 
         if self.cfg.auto_check_updates:
-            QTimer.singleShot(1400, self._auto_check_app_updates_silent)
+            QTimer.singleShot(1400, self, self._auto_check_app_updates_silent)
         if not bk.validate_zapret_dir(self.cfg.zapret_dir):
-            QTimer.singleShot(350, self._prompt_missing_zapret_dir)
+            QTimer.singleShot(350, self, self._prompt_missing_zapret_dir)
         elif self.cfg.auto_check_updates:
-            QTimer.singleShot(2200, self._auto_check_updates_silent)
+            QTimer.singleShot(2200, self, self._auto_check_updates_silent)
         if self.cfg.auto_check_updates and self.cfg.tg_proxy_exe and Path(self.cfg.tg_proxy_exe).is_file():
-            QTimer.singleShot(3200, self._auto_check_tg_updates_silent)
+            QTimer.singleShot(3200, self, self._auto_check_tg_updates_silent)
 
     NAV_SPECS = [
         ("home", "Главная"),
@@ -509,6 +521,35 @@ class MainWindow(QMainWindow):
         )
         lay.addWidget(self.banner_update)
 
+        # Quiet Watchdog Alert Banner (hidden by default)
+        self.watchdog_banner = QFrame()
+        self.watchdog_banner.setObjectName("WatchdogBanner")
+        self.watchdog_banner.setStyleSheet(
+            "QFrame#WatchdogBanner { background-color: rgba(245, 158, 11, 0.14); "
+            "border: 1px solid rgba(245, 158, 11, 0.45); border-radius: 12px; }"
+        )
+        wd_lay = QHBoxLayout(self.watchdog_banner)
+        wd_lay.setContentsMargins(14, 10, 14, 10)
+        wd_lay.setSpacing(10)
+        self.lbl_watchdog_msg = QLabel("")
+        self.lbl_watchdog_msg.setWordWrap(True)
+        self.lbl_watchdog_msg.setStyleSheet("color: #FCD34D; font-weight: 600; font-size: 12px;")
+        self.btn_watchdog_primary = QPushButton("Перезапустить")
+        self.btn_watchdog_primary.setObjectName("PrimaryBtn")
+        self.btn_watchdog_primary.clicked.connect(self._on_watchdog_primary_action)
+        self.btn_watchdog_secondary = QPushButton("")
+        self.btn_watchdog_secondary.setObjectName("AccentBtn")
+        self.btn_watchdog_secondary.clicked.connect(self._on_watchdog_secondary_action)
+        self.btn_watchdog_secondary.hide()
+        self.btn_watchdog_dismiss = QPushButton("Скрыть")
+        self.btn_watchdog_dismiss.clicked.connect(self.watchdog_banner.hide)
+        wd_lay.addWidget(self.lbl_watchdog_msg, 1)
+        wd_lay.addWidget(self.btn_watchdog_primary)
+        wd_lay.addWidget(self.btn_watchdog_secondary)
+        wd_lay.addWidget(self.btn_watchdog_dismiss)
+        self.watchdog_banner.setVisible(False)
+        lay.addWidget(self.watchdog_banner)
+
         # Hero Protection Card
         self.hero_card = QFrame()
         self.hero_card.setObjectName("HeroCard")
@@ -748,6 +789,41 @@ class MainWindow(QMainWindow):
         self.theme_choice.currentIndexChanged.connect(self._apply_appearance)
         self.language_choice.currentIndexChanged.connect(self._apply_appearance)
         lay.addWidget(appearance)
+
+        # Automation Card: Quiet Watchdog + Network-Bound Strategies
+        auto_card = Card()
+        auto_card.add_header(
+            "Автоматизация: Watchdog и профили сетей",
+            "Фоновый контроль падений служб / сбоев обхода и автопереключение стратегии при смене Wi-Fi или сети.",
+        )
+        self.chk_watchdog = ToggleSwitch("Тихий Watchdog (контроль падений и сбоев YouTube/Discord)")
+        self.chk_watchdog.setChecked(self.cfg.watchdog_enabled)
+        self.chk_watchdog.toggled.connect(self._on_toggle_watchdog)
+        self.chk_net_profiles = ToggleSwitch("Привязка стратегии Zapret к Wi-Fi / сети")
+        self.chk_net_profiles.setChecked(self.cfg.network_profiles_enabled)
+        self.chk_net_profiles.toggled.connect(self._on_toggle_network_profiles)
+        auto_card.root.addWidget(self.chk_watchdog)
+        auto_card.root.addWidget(self.chk_net_profiles)
+
+        self.lbl_net_profile_status = QLabel("Текущая сеть: определяется...")
+        self.lbl_net_profile_status.setObjectName("MutedText")
+        self.lbl_net_profile_status.setWordWrap(True)
+        auto_card.root.addWidget(self.lbl_net_profile_status)
+
+        net_btns = QHBoxLayout()
+        net_btns.setSpacing(8)
+        self.btn_bind_network = QPushButton("Привязать текущую сеть")
+        self.btn_bind_network.setObjectName("AccentBtn")
+        self.btn_bind_network.clicked.connect(self._on_bind_current_network)
+        self.btn_clear_net_bindings = QPushButton(
+            f"Очистить привязки ({len(self.cfg.network_strategies)})"
+        )
+        self.btn_clear_net_bindings.clicked.connect(self._on_clear_network_bindings)
+        net_btns.addWidget(self.btn_bind_network)
+        net_btns.addWidget(self.btn_clear_net_bindings)
+        net_btns.addStretch()
+        auto_card.root.addLayout(net_btns)
+        lay.addWidget(auto_card)
 
         pending_hint = QLabel(
             "Изменения YouTube WS, IPSet и Game Filter автоматически собираются в панели "
@@ -1584,33 +1660,294 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         act_open = QAction("Открыть Zapret 2.0 Manager", self)
         act_open.triggered.connect(self._restore_from_tray)
+        self.act_tray_vpn_toggle = QAction("Включить VPN", self)
+        self.act_tray_vpn_toggle.triggered.connect(self._on_tray_vpn_toggle)
+        self.menu_tray_vpn_nodes = QMenu("Быстрая смена узла VPN", menu)
         self.act_tray_pause = QAction("Пауза Zapret (VPN)", self)
         self.act_tray_pause.triggered.connect(self._on_pause_resume_service)
         act_restart = QAction("Перезапустить службу", self)
         act_restart.triggered.connect(self._on_restart_service)
+        self.act_tray_next_strategy = QAction("Переключить на следующую стратегию", self)
+        self.act_tray_next_strategy.triggered.connect(self._on_tray_next_strategy)
+        self.act_tray_next_strategy.setVisible(False)
         act_remove = QAction("Удалить службы Zapret", self)
         act_remove.triggered.connect(self._on_remove_service)
+        self.act_tray_tg_toggle = QAction("Запустить TG Proxy", self)
+        self.act_tray_tg_toggle.triggered.connect(self._on_tray_tg_toggle)
         act_tg_restart = QAction("Перезапустить TG Proxy", self)
         act_tg_restart.triggered.connect(self._on_tg_restart)
-        act_tg_stop = QAction("Остановить TG Proxy", self)
-        act_tg_stop.triggered.connect(self._on_tg_stop)
         act_quit = QAction("Выход", self)
         act_quit.triggered.connect(self._quit_app)
 
         menu.addAction(act_open)
         menu.addSeparator()
+        menu.addAction(self.act_tray_vpn_toggle)
+        menu.addMenu(self.menu_tray_vpn_nodes)
+        menu.addSeparator()
         menu.addAction(self.act_tray_pause)
         menu.addAction(act_restart)
+        menu.addAction(self.act_tray_next_strategy)
         menu.addAction(act_remove)
         menu.addSeparator()
+        menu.addAction(self.act_tray_tg_toggle)
         menu.addAction(act_tg_restart)
-        menu.addAction(act_tg_stop)
         menu.addSeparator()
         menu.addAction(act_quit)
 
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._on_tray_activated)
+        self.tray.messageClicked.connect(self._on_tray_message_clicked)
         self.tray.show()
+        self._sync_tray_menu()
+
+    def _sync_tray_menu(self) -> None:
+        if not hasattr(self, "tray") or not hasattr(self, "act_tray_vpn_toggle"):
+            return
+        vpn_running = False
+        vpn_pending = False
+        vpn_name = ""
+        if hasattr(self, "vpn_page"):
+            vpn_running, vpn_pending, vpn_name = self.vpn_page.current_status_summary()
+            has_profiles = bool(self.vpn_page.profiles)
+            if vpn_pending:
+                self.act_tray_vpn_toggle.setText("Подключение VPN…")
+                self.act_tray_vpn_toggle.setEnabled(False)
+            elif vpn_running:
+                self.act_tray_vpn_toggle.setText(f"Выключить VPN ({vpn_name})" if vpn_name else "Выключить VPN")
+                self.act_tray_vpn_toggle.setEnabled(True)
+            else:
+                self.act_tray_vpn_toggle.setText(f"Включить VPN ({vpn_name})" if vpn_name else "Включить VPN")
+                self.act_tray_vpn_toggle.setEnabled(has_profiles)
+
+            self.menu_tray_vpn_nodes.clear()
+            nodes = self.vpn_page.get_quick_switch_nodes(5)
+            if not nodes:
+                empty_act = QAction("Нет добавленных профилей", self.menu_tray_vpn_nodes)
+                empty_act.setEnabled(False)
+                self.menu_tray_vpn_nodes.addAction(empty_act)
+            else:
+                for n in nodes:
+                    prefix = "● " if n["active"] else ""
+                    suffix = f" ({n['ms']} ms)" if n["ms"] is not None else ""
+                    act = QAction(f"{prefix}{n['name']}{suffix}", self.menu_tray_vpn_nodes)
+                    act.setEnabled(not vpn_pending)
+                    act.triggered.connect(lambda _=False, idx=n["index"]: self._on_tray_select_vpn_node(idx))
+                    self.menu_tray_vpn_nodes.addAction(act)
+
+        if hasattr(self, "act_tray_tg_toggle"):
+            self.act_tray_tg_toggle.setText(
+                "Остановить TG Proxy" if self._last_tg_running else "Запустить TG Proxy"
+            )
+
+        if hasattr(self, "act_tray_next_strategy"):
+            cand = None
+            try:
+                cand = wd.pick_next_fallback_strategy(
+                    mt.load_strategy_history(),
+                    self._last_strategies,
+                    self._last_active_strategy,
+                )
+            except Exception:
+                cand = None
+            if cand:
+                self.act_tray_next_strategy.setText(f"Следующая стратегия: {cand}")
+                self.act_tray_next_strategy.setEnabled(True)
+                self.act_tray_next_strategy.setVisible(True)
+            else:
+                self.act_tray_next_strategy.setVisible(False)
+
+        z_txt = "ON" if self._last_zapret_running else "OFF"
+        v_txt = "…" if vpn_pending else ("ON" if vpn_running else "OFF")
+        tg_txt = "ON" if self._last_tg_running else "OFF"
+        self.tray.setToolTip(f"ZapretManager v{APP_VERSION} — Zapret: {z_txt} | VPN: {v_txt} | TG: {tg_txt}")
+
+    def _on_tray_vpn_toggle(self) -> None:
+        if not hasattr(self, "vpn_page"):
+            return
+        self.vpn_page.guard(self.vpn_page.toggle)
+
+    def _on_tray_select_vpn_node(self, index: int) -> None:
+        if not hasattr(self, "vpn_page"):
+            return
+        self.vpn_page.guard(lambda: self.vpn_page.select_and_switch_node(index))
+
+    def _on_tray_tg_toggle(self) -> None:
+        if self._last_tg_running:
+            self._on_tg_stop()
+        else:
+            self._on_tg_start()
+
+    def _on_tray_next_strategy(self) -> None:
+        cand = wd.pick_next_fallback_strategy(
+            mt.load_strategy_history(),
+            self._last_strategies,
+            self._last_active_strategy,
+        )
+        if not cand:
+            self.show_toast("Нет альтернативной стратегии в истории автоподбора.", "info", 3500)
+            return
+        self._install_strategy_direct(cand, f"Переключение из трея на «{cand}»")
+
+    def _on_tray_message_clicked(self) -> None:
+        self._restore_from_tray()
+        if self._watchdog_pending_event is not None:
+            self._switch_page(0)
+
+    def _notify_watchdog_intentional(self, service: str, expected_running: bool) -> None:
+        if expected_running:
+            self._watchdog.mark_intentional_start(service)
+        else:
+            self._watchdog.mark_intentional_stop(service)
+
+    def _suppress_watchdog(self, seconds: float) -> None:
+        self._watchdog.suppress_for(seconds)
+
+    def _on_toggle_watchdog(self, checked: bool) -> None:
+        self.cfg.watchdog_enabled = bool(checked)
+        save_config(self.cfg)
+        if checked and self.cfg.live_metrics_enabled and not self._pulse_timer.isActive():
+            self._pulse_timer.start()
+        self.log(f"Тихий Watchdog {'включён' if checked else 'выключен'}.")
+
+    def _on_toggle_network_profiles(self, checked: bool) -> None:
+        self.cfg.network_profiles_enabled = bool(checked)
+        save_config(self.cfg)
+        self._net_tracker.reset_applied()
+        self._refresh_network_profile_label()
+        self.log(f"Привязка стратегии к сети {'включена' if checked else 'выключена'}.")
+
+    def _refresh_network_profile_label(self) -> None:
+        if not hasattr(self, "lbl_net_profile_status"):
+            return
+        net = self._current_network or "не определена"
+        bound = self.cfg.network_strategies.get(self._current_network, "") if self._current_network else ""
+        bound_txt = f"  →  привязана «{bound}»" if bound else "  →  не привязана"
+        self.lbl_net_profile_status.setText(f"Текущая сеть: {net}{bound_txt}")
+        if hasattr(self, "btn_clear_net_bindings"):
+            self.btn_clear_net_bindings.setText(f"Очистить привязки ({len(self.cfg.network_strategies)})")
+
+    def _record_network_strategy(self, bat_name: str) -> None:
+        if not self._current_network or not bat_name or not bat_name.lower().endswith(".bat"):
+            return
+        self.cfg.network_strategies[self._current_network] = bat_name
+        save_config(self.cfg)
+        self._refresh_network_profile_label()
+
+    def _on_bind_current_network(self) -> None:
+        if not self._current_network:
+            self._current_network = wd.detect_active_network()
+        if not self._current_network:
+            self.show_toast("Не удалось определить текущую сеть.", "warn", 3500)
+            return
+        bat = self.combo_strategy.currentText().strip() or (
+            f"{self._last_active_strategy}.bat" if self._last_active_strategy else ""
+        )
+        if not bat or not bat.lower().endswith(".bat"):
+            self.show_toast("Сначала выберите стратегию (.bat).", "warn", 3500)
+            return
+        self._record_network_strategy(bat)
+        msg = f"Сеть «{self._current_network}» привязана к стратегии «{bat}»."
+        self.log(msg)
+        self.show_toast(msg, "ok", 4000)
+
+    def _on_clear_network_bindings(self) -> None:
+        self.cfg.network_strategies.clear()
+        save_config(self.cfg)
+        self._net_tracker.reset_applied()
+        self._refresh_network_profile_label()
+        self.show_toast("Привязки сетей очищены.", "ok", 3000)
+
+    def _install_strategy_direct(self, bat_name: str, reason: str) -> None:
+        if not self._ensure_admin_ui():
+            return
+        if not bk.validate_zapret_dir(self.cfg.zapret_dir):
+            self.show_toast("Папка Zapret 2.0.0 не найдена.", "warn", 3500)
+            return
+        self._watchdog.suppress_for(25.0)
+        self._watchdog.mark_intentional_start("zapret", suppress_sec=25.0)
+        self._net_switch_busy = True
+        self.log(f"{reason}...")
+
+        def _done(res: tuple[bool, str]) -> None:
+            self._net_switch_busy = False
+            ok, msg = res
+            self.log(msg)
+            if ok:
+                self._installed_strategy = bat_name
+                self.pending_changes.remove("strategy")
+                self.show_toast(f"Применена стратегия «{bat_name}».", "ok", 4000)
+                self.refresh_all()
+            else:
+                self.show_toast(msg, "warn", 5000)
+                self.refresh_status_only()
+
+        self._run_async(bk.install_service, _done, self.cfg.zapret_dir, bat_name)
+
+    def _apply_network_bound_strategy(self, net_name: str, target_bat: str) -> None:
+        if not bk.is_admin():
+            msg = f"Сеть «{net_name}»: нужна стратегия «{target_bat}», но требуются права администратора."
+            self.log(msg)
+            self.show_toast(msg, "warn", 5000)
+            return
+        self._install_strategy_direct(
+            target_bat,
+            f"Сеть «{net_name}»: автопереключение стратегии на «{target_bat}»",
+        )
+
+    def _handle_watchdog_event(self, ev: wd.WatchdogEvent) -> None:
+        self._watchdog_pending_event = ev
+        self.log(f"[Watchdog] {ev.title}: {ev.message}")
+        if hasattr(self, "watchdog_banner"):
+            self.lbl_watchdog_msg.setText(f"⚠ {ev.title}: {ev.message}")
+            if ev.kind == "zapret_down":
+                self.btn_watchdog_primary.setText("Перезапустить Zapret")
+                self.btn_watchdog_secondary.hide()
+            elif ev.kind == "tg_down":
+                self.btn_watchdog_primary.setText("Запустить TG Proxy")
+                self.btn_watchdog_secondary.hide()
+            elif ev.kind == "vpn_down":
+                self.btn_watchdog_primary.setText("Переподключить VPN")
+                self.btn_watchdog_secondary.hide()
+            elif ev.kind == "dpi_degraded":
+                self.btn_watchdog_primary.setText("Перезапустить Zapret")
+                if ev.next_strategy:
+                    self.btn_watchdog_secondary.setText(f"Попробовать {ev.next_strategy}")
+                    self.btn_watchdog_secondary.show()
+                else:
+                    self.btn_watchdog_secondary.hide()
+            else:
+                self.btn_watchdog_primary.setText("Перезапустить")
+                self.btn_watchdog_secondary.hide()
+            self.watchdog_banner.setVisible(True)
+
+        if hasattr(self, "tray") and self.tray.isVisible():
+            self.tray.showMessage(
+                ev.title,
+                ev.message,
+                QSystemTrayIcon.MessageIcon.Warning,
+                5000,
+            )
+
+    def _on_watchdog_primary_action(self) -> None:
+        ev = self._watchdog_pending_event
+        self.watchdog_banner.hide()
+        if ev is None:
+            return
+        if ev.kind in ("zapret_down", "dpi_degraded"):
+            self._on_restart_service()
+        elif ev.kind == "tg_down":
+            self._on_tg_start()
+        elif ev.kind == "vpn_down" and hasattr(self, "vpn_page"):
+            self.vpn_page.guard(self.vpn_page.toggle)
+
+    def _on_watchdog_secondary_action(self) -> None:
+        ev = self._watchdog_pending_event
+        self.watchdog_banner.hide()
+        if ev is not None and ev.kind == "dpi_degraded" and ev.next_strategy:
+            self._install_strategy_direct(
+                ev.next_strategy,
+                f"[Watchdog] Переключение на стратегию из истории «{ev.next_strategy}»",
+            )
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
@@ -1883,6 +2220,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "UAC", "Запуск с правами администратора отменён.")
 
     def _prompt_missing_zapret_dir(self) -> None:
+        if self._quitting or self._force_quit:
+            return
         if bk.validate_zapret_dir(self.cfg.zapret_dir):
             return
         ans = QMessageBox.question(
@@ -1917,13 +2256,25 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ Refresh
     def _on_timer_tick(self) -> None:
-        if not self.isVisible():
+        if self.isVisible():
+            self._bg_tick_counter = 0
+            self.refresh_status_only()
             return
-        self.refresh_status_only()
+        if self.cfg.watchdog_enabled or self.cfg.network_profiles_enabled:
+            self._bg_tick_counter += 1
+            if self._bg_tick_counter >= 3:
+                self._bg_tick_counter = 0
+                self.refresh_status_only()
 
     def _collect_status_snapshot(self, zdir: str, tg_exe: str) -> dict[str, Any]:
         with self._proc_metrics_lock:
             pm = self._proc_metrics.collect()
+        net_name: Optional[str] = self._current_network
+        if (self.cfg.network_profiles_enabled or self._current_network is None) and (
+            self._net_poll_counter % 3 == 0 or self._current_network is None
+        ):
+            net_name = wd.detect_active_network()
+        self._net_poll_counter += 1
         return {
             "zdir": zdir,
             "st": bk.get_status(zdir),
@@ -1933,6 +2284,7 @@ class MainWindow(QMainWindow):
             "pm": pm,
             "tst": tg.get_tg_status(tg_exe),
             "tg_stats": tg.parse_stats_fields(),
+            "net_name": net_name,
         }
 
     def refresh_status_only(self) -> None:
@@ -2058,11 +2410,41 @@ class MainWindow(QMainWindow):
 
         icon = create_app_icon(running)
         self.setWindowIcon(icon)
+        self._last_zapret_running = running
+        self._last_tg_running = bool(tst.running)
+        self._last_active_strategy = st.active_strategy or ""
+        if snap.get("net_name") is not None:
+            self._current_network = snap["net_name"]
         if hasattr(self, "tray"):
             self.tray.setIcon(icon)
-            self.tray.setToolTip(
-                f"Zapret Manager v{APP_VERSION} — {'Работает' if running else st.zapret_service_state}"
+        if self.cfg.watchdog_enabled:
+            vpn_running = self.vpn_page.is_running() if hasattr(self, "vpn_page") else False
+            vpn_trans = (
+                bool(
+                    self.vpn_page.connecting
+                    or self.vpn_page.routing_probe
+                    or getattr(self.vpn_page, "_switch_target_profile", None)
+                )
+                if hasattr(self, "vpn_page")
+                else False
             )
+            for ev in self._watchdog.observe_services(
+                running, bool(tst.running), vpn_running, vpn_transitioning=vpn_trans
+            ):
+                self._handle_watchdog_event(ev)
+        if self.cfg.network_profiles_enabled and not self._net_switch_busy and st.zapret_dir_valid:
+            avail = self._last_strategies or bk.list_strategies(zdir)
+            switch_res = self._net_tracker.evaluate(
+                self._current_network,
+                self.cfg.network_strategies,
+                avail,
+                st.active_strategy or "",
+                running,
+            )
+            if switch_res is not None:
+                self._apply_network_bound_strategy(switch_res[0], switch_res[1])
+        self._refresh_network_profile_label()
+        self._sync_tray_menu()
 
         self.lbl_strategy.setText(f"Стратегия: {st.active_strategy}" if st.active_strategy else "Стратегия: не задана")
         pids_str = ", ".join(str(p) for p in st.winws_pids) if st.winws_pids else "—"
@@ -2159,7 +2541,11 @@ class MainWindow(QMainWindow):
             self._pulse_timer.stop()
 
     def _on_auto_pulse_tick(self) -> None:
-        if self.cfg.live_metrics_enabled and self.isVisible() and not self._pulse_busy:
+        if (
+            self.cfg.live_metrics_enabled
+            and (self.isVisible() or self.cfg.watchdog_enabled)
+            and not self._pulse_busy
+        ):
             self._on_run_pulse_probe(manual=False)
 
     def _on_run_pulse_probe(self, manual: bool = False) -> None:
@@ -2214,6 +2600,22 @@ class MainWindow(QMainWindow):
 
             if manual:
                 self.log(f"Замер пульса: YouTube {yt_str} мс, Discord {dc_str} мс, Cloudflare {cf_str} мс.")
+
+            if self.cfg.watchdog_enabled:
+                cand = wd.pick_next_fallback_strategy(
+                    mt.load_strategy_history(),
+                    self._last_strategies,
+                    self._last_active_strategy,
+                )
+                ev = self._watchdog.observe_pulse(
+                    bool(yt and yt.ok),
+                    bool(dc and dc.ok),
+                    bool(cf and cf.ok),
+                    self._last_zapret_running,
+                    next_strategy=cand,
+                )
+                if ev is not None:
+                    self._handle_watchdog_event(ev)
 
         self._run_async(
             mt.probe_service_pulse,
@@ -2426,6 +2828,7 @@ class MainWindow(QMainWindow):
 
             st: bk.ZapretStatus = snap["st"]
             strategies: list[str] = data["strategies"]
+            self._last_strategies = list(strategies)
             self._loading_settings = True
             try:
                 cur_sel = self.combo_strategy.currentText()
@@ -2620,12 +3023,16 @@ class MainWindow(QMainWindow):
             if ok:
                 self._installed_strategy = bat_name
                 self.pending_changes.remove("strategy")
+                if self.cfg.network_profiles_enabled and self._current_network:
+                    self._record_network_strategy(bat_name)
                 self.show_toast("Служба zapret установлена и запущена.", "ok")
                 self.refresh_all()
             else:
                 QMessageBox.warning(self, "Установка службы", msg)
                 self.refresh_status_only()
 
+        self._notify_watchdog_intentional("zapret", True)
+        self._suppress_watchdog(20.0)
         self._run_async(
             _task,
             _done,
@@ -2637,6 +3044,8 @@ class MainWindow(QMainWindow):
     def _on_restart_service(self) -> None:
         if not self._ensure_admin_ui():
             return
+        self._notify_watchdog_intentional("zapret", True)
+        self._suppress_watchdog(20.0)
         self.log("Перезапуск службы zapret...")
 
         def _done(res: tuple[bool, str]) -> None:
@@ -2664,9 +3073,11 @@ class MainWindow(QMainWindow):
             self.show_toast("Служба zapret ещё не установлена.", "warn")
             return
         if state == "STOPPED":
+            self._notify_watchdog_intentional("zapret", True)
             self.log("Возобновление службы zapret...")
             fn = bk.resume_service
         else:
+            self._notify_watchdog_intentional("zapret", False)
             self.log("Постановка службы zapret на паузу (для VPN)...")
             fn = bk.pause_service
 
@@ -2715,6 +3126,7 @@ class MainWindow(QMainWindow):
         )
         if ans != QMessageBox.StandardButton.Yes:
             return
+        self._notify_watchdog_intentional("zapret", False)
         self.log("Удаление служб zapret и WinDivert...")
 
         def _done(res: tuple[bool, str]) -> None:
@@ -2964,6 +3376,14 @@ class MainWindow(QMainWindow):
             all_ok, messages, succeeded_keys, needs_vpn = res
             for k in succeeded_keys:
                 self.pending_changes.remove(k)
+            if (
+                all_ok
+                and strategy_item is not None
+                and strategy_item.key in succeeded_keys
+                and self.cfg.network_profiles_enabled
+                and self._current_network
+            ):
+                self._record_network_strategy(strategy_item.new_display)
             for m in messages:
                 if m:
                     self.log(m)
@@ -2978,6 +3398,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Ожидающие изменения", detail)
             self.refresh_all()
 
+        self._suppress_watchdog(25.0)
         self._run_async(_task, _done, busy_text="Применение изменений...")
 
     def _on_open_site_troubleshooter(self) -> None:
@@ -3632,6 +4053,7 @@ class MainWindow(QMainWindow):
         if not self.cfg.tg_proxy_exe or not Path(self.cfg.tg_proxy_exe).is_file():
             QMessageBox.warning(self, "TG WS Proxy", "Сначала выберите TgWsProxy_windows.exe.")
             return
+        self._notify_watchdog_intentional("tg", True)
         self.log("Запуск TG WS Proxy...")
 
         def _done(res: tuple[bool, str]) -> None:
@@ -3655,6 +4077,8 @@ class MainWindow(QMainWindow):
         if not self.cfg.tg_proxy_exe or not Path(self.cfg.tg_proxy_exe).is_file():
             QMessageBox.warning(self, "TG WS Proxy", "Сначала выберите TgWsProxy_windows.exe.")
             return
+        self._notify_watchdog_intentional("tg", True)
+        self._suppress_watchdog(15.0)
         self.log("Перезапуск TG WS Proxy...")
 
         def _done(res: tuple[bool, str]) -> None:
@@ -3675,6 +4099,7 @@ class MainWindow(QMainWindow):
         )
 
     def _on_tg_stop(self) -> None:
+        self._notify_watchdog_intentional("tg", False)
         self.log("Остановка TG WS Proxy...")
 
         def _done(res: tuple[bool, str]) -> None:
