@@ -216,6 +216,9 @@ class AppConfig:
     watchdog_enabled: bool = False
     network_profiles_enabled: bool = False
     network_strategies: dict[str, str] = field(default_factory=dict)
+    lan_proxy_enabled: bool = False
+    lan_proxy_port: int = 8888
+    lan_proxy_mode: str = "zapret_lists"
 
 
 def _sanitize_network_strategies(raw: Any) -> dict[str, str]:
@@ -310,6 +313,13 @@ def load_config(path: Path = CONFIG_PATH) -> AppConfig:
             watchdog_enabled=bool(raw.get("watchdog_enabled", False)),
             network_profiles_enabled=bool(raw.get("network_profiles_enabled", False)),
             network_strategies=_sanitize_network_strategies(raw.get("network_strategies")),
+            lan_proxy_enabled=bool(raw.get("lan_proxy_enabled", False)),
+            lan_proxy_port=_clamp_int(raw.get("lan_proxy_port"), 8888, 1024, 65535),
+            lan_proxy_mode=(
+                str(raw.get("lan_proxy_mode"))
+                if raw.get("lan_proxy_mode") in ("zapret_lists", "all")
+                else "zapret_lists"
+            ),
         )
         changed = False
         if not cfg.zapret_dir or not _is_valid_zapret_dir(Path(cfg.zapret_dir)):

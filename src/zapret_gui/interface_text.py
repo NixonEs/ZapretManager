@@ -121,6 +121,10 @@ ENGLISH = {
     "Привязка стратегии Zapret к Wi-Fi / сети": "Bind Zapret strategy to Wi-Fi / network",
     "Привязать текущую сеть": "Bind current network",
     "Быстрая смена узла VPN": "Quick VPN node switch",
+    "YouTube / Zapret по Wi-Fi": "YouTube / Zapret over Wi-Fi",
+    "Настроить / QR": "Setup / QR",
+    "Запустить YouTube по Wi-Fi": "Start YouTube over Wi-Fi",
+    "Остановить YouTube по Wi-Fi": "Stop YouTube over Wi-Fi",
 }
 
 TATAR = {
@@ -235,6 +239,10 @@ TATAR = {
     "Привязка стратегии Zapret к Wi-Fi / сети": "Zapret стратегиясен Wi-Fi / челтәргә бәйләү",
     "Привязать текущую сеть": "Агымдагы челтәрне бәйләү",
     "Быстрая смена узла VPN": "VPN төенен тиз алмаштыру",
+    "YouTube / Zapret по Wi-Fi": "YouTube / Zapret Wi-Fi аша",
+    "Настроить / QR": "Көйләү / QR",
+    "Запустить YouTube по Wi-Fi": "Wi-Fi аша YouTube-ны кабызу",
+    "Остановить YouTube по Wi-Fi": "Wi-Fi аша YouTube-ны туктату",
 }
 
 TRANSLATIONS = {"en": ENGLISH, "tt": TATAR}

@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
 
 from . import APP_VERSION
 from . import backend as bk
+from . import lan_proxy as lp
 from . import metrics as mt
 from . import tg_lan
 from . import tg_proxy as tg
@@ -129,6 +130,11 @@ class MainWindow(QMainWindow):
         self._last_active_strategy = ""
         self._last_strategies: list[str] = []
         self._watchdog_pending_event: Optional[wd.WatchdogEvent] = None
+        self._lan_proxy = lp.LanHttpProxyServer(
+            port=self.cfg.lan_proxy_port,
+            mode=self.cfg.lan_proxy_mode,
+            zdir=self.cfg.zapret_dir,
+        )
 
         if app is not None:
             app.setProperty("interface_language", self.cfg.language)
@@ -170,6 +176,8 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(2200, self, self._auto_check_updates_silent)
         if self.cfg.auto_check_updates and self.cfg.tg_proxy_exe and Path(self.cfg.tg_proxy_exe).is_file():
             QTimer.singleShot(3200, self, self._auto_check_tg_updates_silent)
+        if self.cfg.lan_proxy_enabled:
+            QTimer.singleShot(500, self, self._autostart_lan_proxy)
 
     NAV_SPECS = [
         ("home", "Главная"),
@@ -718,6 +726,40 @@ class MainWindow(QMainWindow):
         bento_row.addWidget(strat_card, 1)
         bento_row.addWidget(tg_home_card, 1)
         lay.addLayout(bento_row)
+
+        # Compact Wi-Fi HTTP+PAC Proxy Card (YouTube / Zapret over LAN)
+        lan_proxy_card = Card()
+        lp_row = QHBoxLayout()
+        lp_row.setContentsMargins(0, 0, 0, 0)
+        lp_row.setSpacing(12)
+        lp_left = QVBoxLayout()
+        lp_left.setSpacing(2)
+        lp_title_row = QHBoxLayout()
+        lp_title_row.setSpacing(8)
+        lp_title = QLabel("YouTube / Zapret по Wi-Fi")
+        lp_title.setStyleSheet("font-size: 13px; font-weight: 700; color: #F3F6FA;")
+        self.pill_lan_proxy = StatusPill("Выкл", "muted")
+        lp_title_row.addWidget(lp_title)
+        lp_title_row.addWidget(self.pill_lan_proxy)
+        lp_title_row.addStretch()
+        self.lbl_lan_proxy_info = QLabel("HTTP + proxy.pac для телефонов и ТВ в домашней сети")
+        self.lbl_lan_proxy_info.setObjectName("MutedText")
+        self.lbl_lan_proxy_info.setWordWrap(True)
+        lp_left.addLayout(lp_title_row)
+        lp_left.addWidget(self.lbl_lan_proxy_info)
+
+        self.sw_lan_proxy = ToggleSwitch("")
+        self.sw_lan_proxy.setToolTip("Включить или выключить HTTP + PAC прокси по Wi-Fi")
+        self.sw_lan_proxy.toggled.connect(self._on_lan_proxy_toggled)
+        self.btn_lan_proxy_setup = QPushButton("Настроить / QR")
+        self.btn_lan_proxy_setup.setObjectName("AccentBtn")
+        self.btn_lan_proxy_setup.clicked.connect(self._on_open_lan_proxy_dialog)
+
+        lp_row.addLayout(lp_left, 1)
+        lp_row.addWidget(self.sw_lan_proxy)
+        lp_row.addWidget(self.btn_lan_proxy_setup)
+        lan_proxy_card.root.addLayout(lp_row)
+        lay.addWidget(lan_proxy_card)
 
         # Compact Live Metrics Bento Strip
         metrics_hdr = QHBoxLayout()
@@ -1676,6 +1718,8 @@ class MainWindow(QMainWindow):
         self.act_tray_tg_toggle.triggered.connect(self._on_tray_tg_toggle)
         act_tg_restart = QAction("Перезапустить TG Proxy", self)
         act_tg_restart.triggered.connect(self._on_tg_restart)
+        self.act_tray_lan_proxy = QAction("Запустить YouTube по Wi-Fi", self)
+        self.act_tray_lan_proxy.triggered.connect(self._on_tray_lan_proxy_toggle)
         act_quit = QAction("Выход", self)
         act_quit.triggered.connect(self._quit_app)
 
@@ -1689,6 +1733,7 @@ class MainWindow(QMainWindow):
         menu.addAction(self.act_tray_next_strategy)
         menu.addAction(act_remove)
         menu.addSeparator()
+        menu.addAction(self.act_tray_lan_proxy)
         menu.addAction(self.act_tray_tg_toggle)
         menu.addAction(act_tg_restart)
         menu.addSeparator()
@@ -1738,6 +1783,12 @@ class MainWindow(QMainWindow):
             self.act_tray_tg_toggle.setText(
                 "Остановить TG Proxy" if self._last_tg_running else "Запустить TG Proxy"
             )
+        if hasattr(self, "act_tray_lan_proxy") and hasattr(self, "_lan_proxy"):
+            self.act_tray_lan_proxy.setText(
+                "Остановить YouTube по Wi-Fi"
+                if self._lan_proxy.is_running()
+                else "Запустить YouTube по Wi-Fi"
+            )
 
         if hasattr(self, "act_tray_next_strategy"):
             cand = None
@@ -1776,6 +1827,111 @@ class MainWindow(QMainWindow):
             self._on_tg_stop()
         else:
             self._on_tg_start()
+
+    def _autostart_lan_proxy(self) -> None:
+        if self._quitting or self._force_quit or not self.cfg.lan_proxy_enabled:
+            return
+        ok, msg = self._start_lan_proxy(self.cfg.lan_proxy_port, self.cfg.lan_proxy_mode)
+        if not ok:
+            self.show_toast(msg, "warn", 5000)
+
+    def _start_lan_proxy(self, port: int, mode: str) -> tuple[bool, str]:
+        try:
+            valid_port = int(port)
+            if not (1024 <= valid_port <= 65535):
+                raise ValueError
+        except (TypeError, ValueError):
+            return False, "Порт должен быть в диапазоне 1024–65535."
+        safe_mode = "all" if mode == "all" else "zapret_lists"
+        self.cfg.lan_proxy_port = valid_port
+        self.cfg.lan_proxy_mode = safe_mode
+        ok, msg = self._lan_proxy.start(port=valid_port, mode=safe_mode, zdir=self.cfg.zapret_dir)
+        if not ok:
+            self.cfg.lan_proxy_enabled = False
+            save_config(self.cfg)
+            self.log(msg)
+            self._refresh_lan_proxy_ui()
+            return False, msg
+
+        self.cfg.lan_proxy_enabled = True
+        save_config(self.cfg)
+        if bk.is_admin():
+            ok_fw, msg_fw = lp.ensure_lan_proxy_firewall_rule(valid_port)
+            full_msg = f"{msg} {msg_fw}"
+            if not ok_fw:
+                self.log(full_msg)
+                self._refresh_lan_proxy_ui()
+                return True, full_msg
+        else:
+            full_msg = f"{msg} Для автоматического открытия порта в Брандмауэре нужны права администратора."
+        self.log(full_msg)
+        self._refresh_lan_proxy_ui()
+        return True, full_msg
+
+    def _stop_lan_proxy(self) -> tuple[bool, str]:
+        self._lan_proxy.stop()
+        self.cfg.lan_proxy_enabled = False
+        save_config(self.cfg)
+        msg = "Wi-Fi прокси остановлен."
+        if bk.is_admin():
+            _, msg_fw = lp.remove_lan_proxy_firewall_rule()
+            msg = f"{msg} {msg_fw}"
+        self.log(msg)
+        self._refresh_lan_proxy_ui()
+        return True, msg
+
+    def _on_lan_proxy_toggled(self, checked: bool) -> None:
+        if checked:
+            ok, msg = self._start_lan_proxy(self.cfg.lan_proxy_port, self.cfg.lan_proxy_mode)
+            self.show_toast(msg, "ok" if ok else "warn", 4500)
+        else:
+            _, msg = self._stop_lan_proxy()
+            self.show_toast(msg, "info", 3500)
+
+    def _on_tray_lan_proxy_toggle(self) -> None:
+        if self._lan_proxy.is_running():
+            _, msg = self._stop_lan_proxy()
+            self.show_toast(msg, "info", 3500)
+        else:
+            ok, msg = self._start_lan_proxy(self.cfg.lan_proxy_port, self.cfg.lan_proxy_mode)
+            self.show_toast(msg, "ok" if ok else "warn", 4500)
+
+    def _refresh_lan_proxy_ui(self) -> None:
+        if not hasattr(self, "_lan_proxy") or not hasattr(self, "pill_lan_proxy"):
+            return
+        stats = self._lan_proxy.get_stats()
+        self.sw_lan_proxy.blockSignals(True)
+        self.sw_lan_proxy.setChecked(stats.running)
+        self.sw_lan_proxy.blockSignals(False)
+        if stats.running:
+            ips = tg_lan.get_local_lan_ips()
+            host_disp = ips[0] if ips else "127.0.0.1"
+            self.pill_lan_proxy.set_state(f":{stats.port}", "ok")
+            self.lbl_lan_proxy_info.setText(
+                f"http://{host_disp}:{stats.port}/proxy.pac  •  "
+                f"активно: {stats.active_connections}  •  "
+                f"↑{lp.format_bytes(stats.bytes_up)} ↓{lp.format_bytes(stats.bytes_down)}"
+            )
+        else:
+            self.pill_lan_proxy.set_state("Выкл", "muted")
+            self.lbl_lan_proxy_info.setText("HTTP + proxy.pac для телефонов и ТВ в домашней сети")
+        self._sync_tray_menu()
+
+    def _on_open_lan_proxy_dialog(self) -> None:
+        dlg = lp.LanProxyDialog(
+            self._lan_proxy,
+            zdir=self.cfg.zapret_dir,
+            port=self.cfg.lan_proxy_port,
+            mode=self.cfg.lan_proxy_mode,
+            on_start=self._start_lan_proxy,
+            on_stop=self._stop_lan_proxy,
+            on_open_firewall=lp.ensure_lan_proxy_firewall_rule,
+            parent=self,
+        )
+        if self.cfg.language != "ru":
+            translate_widgets(dlg, self.cfg.language)
+        dlg.exec()
+        self._refresh_lan_proxy_ui()
 
     def _on_tray_next_strategy(self) -> None:
         cand = wd.pick_next_fallback_strategy(
@@ -1984,6 +2140,8 @@ class MainWindow(QMainWindow):
             self._pulse_timer.stop()
         if hasattr(self, "vpn_page"):
             self.vpn_page.shutdown()
+        if hasattr(self, "_lan_proxy"):
+            self._lan_proxy.stop()
 
         for w in list(self._workers):
             for sig in (w.finished_ok, w.failed, w.finished):
@@ -2444,7 +2602,7 @@ class MainWindow(QMainWindow):
             if switch_res is not None:
                 self._apply_network_bound_strategy(switch_res[0], switch_res[1])
         self._refresh_network_profile_label()
-        self._sync_tray_menu()
+        self._refresh_lan_proxy_ui()
 
         self.lbl_strategy.setText(f"Стратегия: {st.active_strategy}" if st.active_strategy else "Стратегия: не задана")
         pids_str = ", ".join(str(p) for p in st.winws_pids) if st.winws_pids else "—"
@@ -3563,6 +3721,8 @@ class MainWindow(QMainWindow):
             self._set_list_dirty(filename, False)
         finally:
             self._loading_lists = False
+        if hasattr(self, "_lan_proxy"):
+            self._lan_proxy.update_config(zdir=self.cfg.zapret_dir)
         if and_restart:
             self._on_restart_service()
         else:
