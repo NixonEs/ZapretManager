@@ -108,6 +108,10 @@ ENGLISH = {
     "+ Бесплатный WARP": "+ Free WARP",
     "Проверить задержки": "Check latency",
     "Переключить узел": "Switch node",
+    "Проверить все обновления": "Check all updates",
+    "Блокировка рекламы (DNS)": "Ad blocking (DNS)",
+    "Авто · только недоступные сайты": "Auto · unreachable sites only",
+    "Консольный тест Flowseal (PowerShell / DPI 16–20)": "Flowseal console test (PowerShell / DPI 16–20)",
 }
 
 TATAR = {
@@ -209,6 +213,10 @@ TATAR = {
     "+ Бесплатный WARP": "+ Бушлай WARP",
     "Проверить задержки": "Тоткарлыкларны тикшерү",
     "Переключить узел": "Төенне алмаштыру",
+    "Проверить все обновления": "Барлык яңартуларны тикшерү",
+    "Блокировка рекламы (DNS)": "Рекламаны блоклау (DNS)",
+    "Авто · только недоступные сайты": "Авто · ачылмаган сайтлар гына",
+    "Консольный тест Flowseal (PowerShell / DPI 16–20)": "Flowseal консоль сынавы (PowerShell / DPI 16–20)",
 }
 
 TRANSLATIONS = {"en": ENGLISH, "tt": TATAR}

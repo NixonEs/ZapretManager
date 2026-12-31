@@ -464,13 +464,6 @@ class MainWindow(QMainWindow):
         self.btn_home_doctor.setToolTip("Пошаговая диагностика конкретного домена (DNS → TCP → TLS → 36 КБ → HTTP)")
         self.btn_home_doctor.clicked.connect(self._on_open_site_troubleshooter)
 
-        btn_quick_test = QPushButton("Быстрый тест")
-        btn_quick_test.setObjectName("AccentBtn")
-        btn_quick_test.setIcon(create_nav_icon("diag", "#67E8F9", 16))
-        btn_quick_test.setIconSize(QSize(16, 16))
-        btn_quick_test.setToolTip(self._tooltip_html("tests"))
-        btn_quick_test.clicked.connect(self._on_quick_test_from_home)
-
         btn_refresh = QPushButton("Обновить")
         btn_refresh.setIcon(create_nav_icon("refresh", "#DCE4EE", 16))
         btn_refresh.setIconSize(QSize(16, 16))
@@ -478,7 +471,6 @@ class MainWindow(QMainWindow):
         btn_refresh.clicked.connect(self.refresh_all)
 
         top_hdr.addWidget(self.btn_home_doctor)
-        top_hdr.addWidget(btn_quick_test)
         top_hdr.addWidget(btn_refresh)
         lay.addLayout(top_hdr)
 
@@ -696,16 +688,9 @@ class MainWindow(QMainWindow):
         metrics_hdr.addWidget(InfoButton("live_metrics"))
         metrics_hdr.addStretch()
 
-        self.sw_home_pulse = ToggleSwitch("Авто 60с")
-        self.sw_home_pulse.setChecked(self.cfg.live_metrics_enabled)
-        self.sw_home_pulse.toggled.connect(self._on_toggle_live_metrics)
-        self.btn_home_pulse = QPushButton("Замерить")
-        self.btn_home_pulse.clicked.connect(lambda: self._on_run_pulse_probe(manual=True))
         btn_open_charts = QPushButton("Графики")
         btn_open_charts.setObjectName("AccentBtn")
         btn_open_charts.clicked.connect(lambda: self._switch_page(4))
-        metrics_hdr.addWidget(self.sw_home_pulse)
-        metrics_hdr.addWidget(self.btn_home_pulse)
         metrics_hdr.addWidget(btn_open_charts)
         lay.addLayout(metrics_hdr)
 
@@ -764,23 +749,13 @@ class MainWindow(QMainWindow):
         self.language_choice.currentIndexChanged.connect(self._apply_appearance)
         lay.addWidget(appearance)
 
-        # Dirty banner
-        self.banner_reinstall = QFrame()
-        self.banner_reinstall.setObjectName("BannerWarn")
-        b_lay = QHBoxLayout(self.banner_reinstall)
-        b_lay.setContentsMargins(14, 10, 14, 10)
-        b_lbl = QLabel(
-            "Настройки YouTube WS или Game Filter изменены. Чтобы они вступили в силу в службе, "
-            "переустановите службу с выбранной стратегией."
+        pending_hint = QLabel(
+            "Изменения YouTube WS, IPSet и Game Filter автоматически собираются в панели "
+            "«Применить / Откатить» внизу левого меню."
         )
-        b_lbl.setWordWrap(True)
-        b_apply = QPushButton("Переустановить службу сейчас")
-        b_apply.setObjectName("WarnBtn")
-        b_apply.clicked.connect(self._on_install_service)
-        b_lay.addWidget(b_lbl, 1)
-        b_lay.addWidget(b_apply)
-        self.banner_reinstall.hide()
-        lay.addWidget(self.banner_reinstall)
+        pending_hint.setObjectName("MutedText")
+        pending_hint.setWordWrap(True)
+        lay.addWidget(pending_hint)
 
         # 1. YouTube WS
         yt_card = Card()
@@ -802,13 +777,6 @@ class MainWindow(QMainWindow):
         )
         self.yt_tiles.changed.connect(self._on_yt_selection_changed)
         yt_card.root.addWidget(self.yt_tiles)
-        yt_btn_row = QHBoxLayout()
-        yt_btn_row.addStretch()
-        btn_save_yt = QPushButton("Применить YouTube WS")
-        btn_save_yt.setObjectName("PrimaryBtn")
-        btn_save_yt.clicked.connect(self._on_save_youtube_ws)
-        yt_btn_row.addWidget(btn_save_yt)
-        yt_card.root.addLayout(yt_btn_row)
         lay.addWidget(yt_card)
 
         # 2. IPSet Filter
@@ -830,13 +798,6 @@ class MainWindow(QMainWindow):
         )
         self.ip_tiles.changed.connect(self._on_ipset_selection_changed)
         ip_card.root.addWidget(self.ip_tiles)
-        ip_btn_row = QHBoxLayout()
-        ip_btn_row.addStretch()
-        btn_save_ip = QPushButton("Переключить IPSet")
-        btn_save_ip.setObjectName("PrimaryBtn")
-        btn_save_ip.clicked.connect(self._on_save_ipset)
-        ip_btn_row.addWidget(btn_save_ip)
-        ip_card.root.addLayout(ip_btn_row)
         lay.addWidget(ip_card)
 
         # 3. Game Filter
@@ -874,10 +835,6 @@ class MainWindow(QMainWindow):
         self.edit_gf_udp.editingFinished.connect(self._on_gf_selection_changed)
         gf_ports_row.addWidget(self.edit_gf_udp)
         gf_ports_row.addStretch()
-        btn_save_gf = QPushButton("Сохранить Game Filter")
-        btn_save_gf.setObjectName("PrimaryBtn")
-        btn_save_gf.clicked.connect(self._on_save_game_filter)
-        gf_ports_row.addWidget(btn_save_gf)
         gf_card.root.addLayout(gf_ports_row)
         lay.addWidget(gf_card)
 
@@ -905,20 +862,6 @@ class MainWindow(QMainWindow):
         fk_grid.setColumnStretch(1, 1)
         fk_card.root.addLayout(fk_grid)
         lay.addWidget(fk_card)
-
-        # 5. Auto-update check
-        upd_card = Card()
-        upd_card.add_header(
-            "Автопроверка обновлений",
-            "При запуске ZapretManager проверяет новые релизы самой программы, Zapret и TG WS Proxy на GitHub.",
-            "auto_updates",
-        )
-        self.chk_auto_updates = ToggleSwitch(
-            "Автоматически проверять обновления (ZapretManager, Zapret и TG Proxy) при запуске"
-        )
-        self.chk_auto_updates.clicked.connect(self._on_toggle_auto_updates)
-        upd_card.root.addWidget(self.chk_auto_updates)
-        lay.addWidget(upd_card)
 
         lay.addStretch()
         return self._wrap_scroll(page)
@@ -1004,8 +947,6 @@ class MainWindow(QMainWindow):
         self.btn_tg_stop = QPushButton("Остановить")
         self.btn_tg_stop.setObjectName("DangerBtn")
         self.btn_tg_stop.clicked.connect(self._on_tg_stop)
-        self.btn_tg_chk_upd = QPushButton("Проверить обновление")
-        self.btn_tg_chk_upd.clicked.connect(self._on_tg_check_updates)
         btn_tg_pick = QPushButton("Выбрать exe...")
         btn_tg_pick.clicked.connect(self._on_tg_pick_exe)
 
@@ -1013,7 +954,6 @@ class MainWindow(QMainWindow):
         row_ctrl.addWidget(self.btn_tg_restart)
         row_ctrl.addWidget(self.btn_tg_stop)
         row_ctrl.addStretch()
-        row_ctrl.addWidget(self.btn_tg_chk_upd)
         row_ctrl.addWidget(btn_tg_pick)
         st_card.root.addLayout(row_ctrl)
 
@@ -1339,12 +1279,7 @@ class MainWindow(QMainWindow):
         btn_copy_report = QPushButton("Скопировать отчёт")
         btn_copy_report.setToolTip(self._tooltip_html("diag_report"))
         btn_copy_report.clicked.connect(self._on_copy_report)
-        self.btn_diag_doctor = QPushButton("Сайт не открывается?")
-        self.btn_diag_doctor.setObjectName("WarnBtn")
-        self.btn_diag_doctor.setToolTip("Пошаговая диагностика конкретного домена (DNS → TCP → TLS → 36 КБ → HTTP)")
-        self.btn_diag_doctor.clicked.connect(self._on_open_site_troubleshooter)
         diag_btns.addWidget(self.btn_diag)
-        diag_btns.addWidget(self.btn_diag_doctor)
         diag_btns.addWidget(self.btn_fix_ts)
         diag_btns.addWidget(btn_discord_cache)
         diag_btns.addStretch()
@@ -1508,10 +1443,7 @@ class MainWindow(QMainWindow):
         self.btn_qtest = QPushButton("Быстрый тест сайтов")
         self.btn_qtest.setObjectName("PrimaryBtn")
         self.btn_qtest.clicked.connect(self._on_quick_test)
-        self.btn_ps1 = QPushButton("Полный тест стратегий (PowerShell)")
-        self.btn_ps1.clicked.connect(self._on_launch_ps1)
         t_btns.addWidget(self.btn_qtest)
-        t_btns.addWidget(self.btn_ps1)
         t_btns.addStretch()
         test_card.root.addLayout(t_btns)
         self.test_box = TableWithEmptyState(
@@ -1531,31 +1463,42 @@ class MainWindow(QMainWindow):
         upd_card = Card()
         upd_card.add_header(
             "Обновления программы, списков и Hosts",
-            "Проверка новых релизов ZapretManager и Zapret на GitHub, загрузка ipset-all.txt и сверка файла hosts.",
+            "Единая проверка релизов ZapretManager, Zapret 2.0 и TG WS Proxy на GitHub, загрузка ipset-all.txt и сверка файла hosts.",
             "updates_hosts",
         )
         u_row1 = FlowLayout(h_spacing=8, v_spacing=8)
-        self.btn_chk_app_ver = QPushButton("Проверить ZapretManager")
-        self.btn_chk_app_ver.setIcon(create_nav_icon("download", "#DCE4EE", 15))
-        self.btn_chk_app_ver.setIconSize(QSize(15, 15))
-        self.btn_chk_app_ver.clicked.connect(self._on_check_app_github)
+        self.btn_chk_all_upd = QPushButton("Проверить все обновления")
+        self.btn_chk_all_upd.setObjectName("PrimaryBtn")
+        self.btn_chk_all_upd.setIcon(create_nav_icon("download", "#04130D", 15))
+        self.btn_chk_all_upd.setIconSize(QSize(15, 15))
+        self.btn_chk_all_upd.clicked.connect(self._on_check_all_updates)
+
         self.btn_update_app = QPushButton("Обновить ZapretManager")
-        self.btn_update_app.setObjectName("PrimaryBtn")
+        self.btn_update_app.setObjectName("SuccessBtn")
         self.btn_update_app.hide()
         self.btn_update_app.clicked.connect(self._on_apply_app_update)
 
-        self.btn_chk_ver = QPushButton("Проверить Zapret 2.0")
-        self.btn_chk_ver.clicked.connect(self._on_check_github)
         self.btn_update_zapret = QPushButton("Обновить Zapret с GitHub")
-        self.btn_update_zapret.setObjectName("PrimaryBtn")
+        self.btn_update_zapret.setObjectName("SuccessBtn")
         self.btn_update_zapret.hide()
         self.btn_update_zapret.clicked.connect(self._on_apply_zapret_update)
 
-        u_row1.addWidget(self.btn_chk_app_ver)
+        self.btn_update_tg = QPushButton("Обновить TG Proxy")
+        self.btn_update_tg.setObjectName("SuccessBtn")
+        self.btn_update_tg.hide()
+        self.btn_update_tg.clicked.connect(self._on_apply_tg_update)
+
+        u_row1.addWidget(self.btn_chk_all_upd)
         u_row1.addWidget(self.btn_update_app)
-        u_row1.addWidget(self.btn_chk_ver)
         u_row1.addWidget(self.btn_update_zapret)
+        u_row1.addWidget(self.btn_update_tg)
         upd_card.root.addLayout(u_row1)
+
+        self.chk_auto_updates = ToggleSwitch(
+            "Автоматически проверять обновления (ZapretManager, Zapret и TG Proxy) при запуске"
+        )
+        self.chk_auto_updates.clicked.connect(self._on_toggle_auto_updates)
+        upd_card.root.addWidget(self.chk_auto_updates)
 
         u_row2 = FlowLayout(h_spacing=8, v_spacing=8)
         self.btn_upd_ip = QPushButton("Обновить список IPSet")
@@ -2205,11 +2148,10 @@ class MainWindow(QMainWindow):
     def _on_toggle_live_metrics(self, checked: bool) -> None:
         self.cfg.live_metrics_enabled = bool(checked)
         save_config(self.cfg)
-        for sw in (self.sw_home_pulse, self.sw_diag_pulse):
-            if sw.isChecked() != checked:
-                sw.blockSignals(True)
-                sw.setChecked(checked)
-                sw.blockSignals(False)
+        if self.sw_diag_pulse.isChecked() != checked:
+            self.sw_diag_pulse.blockSignals(True)
+            self.sw_diag_pulse.setChecked(checked)
+            self.sw_diag_pulse.blockSignals(False)
         if checked:
             self._pulse_timer.start()
             self._on_run_pulse_probe(manual=False)
@@ -2676,7 +2618,6 @@ class MainWindow(QMainWindow):
                 save_config(self.cfg)
             self.log(msg)
             if ok:
-                self.banner_reinstall.hide()
                 self._installed_strategy = bat_name
                 self.pending_changes.remove("strategy")
                 self.show_toast("Служба zapret установлена и запущена.", "ok")
@@ -2756,9 +2697,13 @@ class MainWindow(QMainWindow):
         if dlg._results:
             mt.record_strategy_benchmark(dlg._results)
             self._refresh_strategy_history_table()
-        if res_code == QDialog.DialogCode.Accepted and dlg.selected_strategy:
-            self.combo_strategy.setCurrentText(dlg.selected_strategy)
-            self._on_install_service()
+        if res_code == QDialog.DialogCode.Accepted:
+            if getattr(dlg, "launch_ps1_requested", False):
+                self._on_launch_ps1()
+                return
+            if dlg.selected_strategy:
+                self.combo_strategy.setCurrentText(dlg.selected_strategy)
+                self._on_install_service()
 
     def _on_remove_service(self) -> None:
         if not self._ensure_admin_ui():
@@ -2787,7 +2732,6 @@ class MainWindow(QMainWindow):
         if ok:
             self._saved_yt_mode = mode
             self.pending_changes.remove("youtube_ws")
-            self.banner_reinstall.show()
             self.refresh_status_only()
             self.pill_ytws.set_state(mode, "ok" if mode != "disabled" else "muted")
             self.show_toast(f"YouTube WS: {mode}. Переустановите службу для применения.", "info")
@@ -2822,7 +2766,6 @@ class MainWindow(QMainWindow):
         self._saved_gf_tcp = tcp_range
         self._saved_gf_udp = udp_range
         self.pending_changes.remove("game_filter")
-        self.banner_reinstall.show()
         self.refresh_status_only()
         self.pill_gf.set_state(mode, "ok" if mode != "disabled" else "muted")
         self.show_toast(f"Game Filter: {mode}. Переустановите службу для применения.", "info")
@@ -3368,10 +3311,6 @@ class MainWindow(QMainWindow):
 
         self._run_async(bk.clear_discord_cache, _done)
 
-    def _on_quick_test_from_home(self) -> None:
-        self._switch_page(4)
-        self._on_quick_test()
-
     def _on_quick_test(self) -> None:
         self.log("Выполняется быстрый тест доступности сайтов...")
 
@@ -3455,7 +3394,7 @@ class MainWindow(QMainWindow):
             self.cfg.zapret_dir,
             prev_bat,
             True,
-            busy_btn=self.btn_ps1,
+            busy_btn=self.btn_auto_strategy,
             busy_text="Тест в PowerShell...",
         )
 
@@ -3503,12 +3442,19 @@ class MainWindow(QMainWindow):
             show_busy=False,
         )
 
+    def _on_check_all_updates(self) -> None:
+        self.lbl_upd_result.setText("Проверка обновлений ZapretManager, Zapret 2.0 и TG WS Proxy...")
+        self.log("Запущена единая проверка обновлений на GitHub...")
+        self._on_check_app_github()
+        self._on_check_github()
+        self._on_tg_check_updates()
+
     def _on_check_app_github(self) -> None:
         self.lbl_upd_result.setText("Проверка последней версии ZapretManager на GitHub...")
         self._run_async(
             bk.get_latest_app_release,
             lambda rel: self._apply_app_release_info(rel, silent=False),
-            busy_btn=self.btn_chk_app_ver,
+            busy_btn=self.btn_chk_all_upd,
             busy_text="Проверка...",
         )
 
@@ -3612,8 +3558,7 @@ class MainWindow(QMainWindow):
             bk.get_latest_release_info,
             lambda rel: self._apply_release_info(rel, silent=False),
             self.cfg.zapret_dir,
-            busy_btn=self.btn_chk_ver,
-            busy_text="Проверка...",
+            show_busy=False,
         )
 
     def _on_apply_zapret_update(self) -> None:
@@ -3875,10 +3820,13 @@ class MainWindow(QMainWindow):
             )
             self.lbl_tg_banner_update.setText(msg)
             self.banner_tg_update.show()
+            self.btn_update_tg.setText(f"Обновить TG Proxy до v{rel.remote_version}")
+            self.btn_update_tg.show()
             self.log(f"Найдена новая версия TG WS Proxy: v{rel.remote_version}.")
         else:
             self._pending_tg_release = None
             self.banner_tg_update.hide()
+            self.btn_update_tg.hide()
             if not silent:
                 msg = f"Установлена актуальная версия TG WS Proxy: v{rel.local_version}"
                 self.log(msg)
@@ -3896,13 +3844,14 @@ class MainWindow(QMainWindow):
         )
 
     def _on_tg_check_updates(self) -> None:
+        if not self.cfg.tg_proxy_exe or not Path(self.cfg.tg_proxy_exe).is_file():
+            return
         self.log("Проверка обновлений TG WS Proxy на GitHub...")
         self._run_async(
             tg.get_latest_tg_release,
             lambda rel: self._apply_tg_release_info(rel, silent=False),
             self.cfg.tg_proxy_exe,
-            busy_btn=self.btn_tg_chk_upd,
-            busy_text="Проверка...",
+            show_busy=False,
         )
 
     def _on_open_tg_release_page(self) -> None:
@@ -3931,6 +3880,7 @@ class MainWindow(QMainWindow):
             if ok:
                 self._pending_tg_release = None
                 self.banner_tg_update.hide()
+                self.btn_update_tg.hide()
                 self._refresh_nav_icons()
                 self._refresh_tg_tab()
                 self.show_toast(msg, "ok", 4500)

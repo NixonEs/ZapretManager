@@ -574,13 +574,18 @@ class VpnPage(QWidget):
         routing = QFormLayout()
         self.route_mode = QComboBox()
         self.route_mode.setProperty("translate_items", True)
-        for label, key in (("Весь трафик", "full"), ("Гибрид · Zapret + VPN", "hybrid"), ("Только мой список", "list")):
+        for label, key in (
+            ("Весь трафик", "full"),
+            ("Гибрид · Zapret + VPN", "hybrid"),
+            ("Только мой список", "list"),
+            ("Авто · только недоступные сайты", "auto_probe"),
+        ):
             self.route_mode.addItem(label, key)
-        self.route_mode.setCurrentIndex(max(0, self.route_mode.findData(self.data.get("route_mode", "full"))))
+        saved_mode = str(self.data.get("route_mode", "full"))
+        if bool(self.data.get("auto_route_sites", False)) and saved_mode != "auto_probe":
+            saved_mode = "auto_probe"
+        self.route_mode.setCurrentIndex(max(0, self.route_mode.findData(saved_mode)))
         routing.addRow("Маршрутизация", self.route_mode)
-        self.adguard = QCheckBox("Фильтровать рекламу через AdGuard DNS")
-        self.adguard.setChecked(bool(self.data.get("adguard", False)))
-        routing.addRow(self.adguard)
 
         self.split_dns_check = QCheckBox("Split-DNS")
         self.split_dns_check.setChecked(bool(self.data.get("split_dns", True)))
@@ -591,16 +596,31 @@ class VpnPage(QWidget):
 
         adblock_row = QHBoxLayout()
         adblock_row.setSpacing(8)
-        self.adblock_check = QCheckBox("AdBlock (DNS)")
-        self.adblock_check.setChecked(bool(self.data.get("adblock", False)))
+        self.adblock_check = QCheckBox("Блокировка рекламы (DNS)")
         self.adblock_list_combo = QComboBox()
-        for ab_label, ab_key in (("AdGuard", "adguard"), ("OISD", "oisd"), ("HaGeZi", "hagezi")):
+        for ab_label, ab_key in (
+            ("Фильтры AdGuard (sing-box)", "adguard"),
+            ("Фильтры OISD (sing-box)", "oisd"),
+            ("Фильтры HaGeZi (sing-box)", "hagezi"),
+            ("Сервер AdGuard DNS (94.140.14.14)", "adguard_dns"),
+        ):
             self.adblock_list_combo.addItem(ab_label, ab_key)
+        saved_ab = bool(self.data.get("adblock", False))
+        saved_ag = bool(self.data.get("adguard", False))
         saved_lists = self.data.get("adblock_lists")
-        if isinstance(saved_lists, list) and saved_lists:
-            idx_ab = self.adblock_list_combo.findData(str(saved_lists[0]).strip().lower())
-            if idx_ab >= 0:
-                self.adblock_list_combo.setCurrentIndex(idx_ab)
+        if saved_ab:
+            self.adblock_check.setChecked(True)
+            if isinstance(saved_lists, list) and saved_lists:
+                idx_ab = self.adblock_list_combo.findData(str(saved_lists[0]).strip().lower())
+                if idx_ab >= 0:
+                    self.adblock_list_combo.setCurrentIndex(idx_ab)
+        elif saved_ag:
+            self.adblock_check.setChecked(True)
+            idx_ag = self.adblock_list_combo.findData("adguard_dns")
+            if idx_ag >= 0:
+                self.adblock_list_combo.setCurrentIndex(idx_ag)
+        else:
+            self.adblock_check.setChecked(False)
         self.adblock_whitelist_edit = QLineEdit()
         saved_wl = self.data.get("adblock_whitelist")
         if isinstance(saved_wl, list):
@@ -675,14 +695,11 @@ class VpnPage(QWidget):
         self.default_sites.setMinimumHeight(40)
         self.default_sites.clicked.connect(lambda: self.guard(self.edit_default_sites))
         sites_group.addWidget(self.default_sites)
-        self.auto_route_sites = QCheckBox("VPN только для проверенных недоступных сайтов")
-        self.auto_route_sites.setChecked(bool(self.data.get("auto_route_sites", False)))
-        self.auto_route_sites.setToolTip(
-            "Перед подключением проверяет домены из списка ниже по HTTPS. Остальные сайты, .ru и .рф идут напрямую."
-        )
-        sites_group.addWidget(self.auto_route_sites)
         self.probe_sites = QLineEdit(str(self.data.get("probe_sites", "")))
-        self.probe_sites.setPlaceholderText("Сайты для проверки, например youtube.com, discord.com")
+        self.probe_sites.setPlaceholderText("Сайты для автопроверки, например youtube.com, discord.com")
+        self.probe_sites.setToolTip(
+            "В режиме «Авто · только недоступные сайты» проверяет домены по HTTPS. Остальные сайты, .ru и .рф идут напрямую."
+        )
         sites_group.addWidget(self.probe_sites)
 
         self.force_sites = ExceptionList(True, self.data.get("force_entries"), self.data.get("force_sites", ""))
@@ -692,7 +709,6 @@ class VpnPage(QWidget):
             self.apps,
             self.networks,
             self.sites,
-            self.auto_route_sites,
             self.probe_sites,
             processes,
             files,
@@ -705,7 +721,6 @@ class VpnPage(QWidget):
         layout.addStretch()
 
         for signal in (
-            self.adguard.toggled,
             self.split_dns_check.toggled,
             self.adblock_check.toggled,
             self.adblock_list_combo.currentIndexChanged,
@@ -713,7 +728,6 @@ class VpnPage(QWidget):
             self.kill_switch_check.toggled,
             self.route_mode.currentIndexChanged,
             self.force_sites.changed,
-            self.auto_route_sites.toggled,
             self.probe_sites.editingFinished,
             self.auto_server.toggled,
             self.list.currentIndexChanged,
@@ -1142,20 +1156,32 @@ class VpnPage(QWidget):
         except (ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
             QMessageBox.warning(self, "VPN", str(exc))
 
+    def _is_adguard_dns_enabled(self) -> bool:
+        return self.adblock_check.isChecked() and self.adblock_list_combo.currentData() == "adguard_dns"
+
+    def _is_adblock_rules_enabled(self) -> bool:
+        return self.adblock_check.isChecked() and self.adblock_list_combo.currentData() in (
+            "adguard",
+            "oisd",
+            "hagezi",
+        )
+
     def save(self, *_):
         ab_key = str(self.adblock_list_combo.currentData() or "adguard").strip().lower()
+        ab_rules = ab_key in ("adguard", "oisd", "hagezi")
+        mode_val = str(self.route_mode.currentData() or "full")
         self.data.update(
             index=self.list.currentIndex(),
-            adguard=self.adguard.isChecked(),
+            adguard=self._is_adguard_dns_enabled(),
             split_dns=self.split_dns_check.isChecked(),
-            adblock=self.adblock_check.isChecked(),
-            adblock_lists=[ab_key],
+            adblock=self._is_adblock_rules_enabled(),
+            adblock_lists=[ab_key] if ab_rules else list(self.data.get("adblock_lists", ["adguard"])),
             adblock_whitelist=self._adblock_whitelist_list(),
             kill_switch=self.kill_switch_check.isChecked(),
-            route_mode=self.route_mode.currentData(),
+            route_mode=mode_val,
             force_entries=self.force_sites.entries,
             auto_server=self.auto_server.isChecked(),
-            auto_route_sites=self.auto_route_sites.isChecked(),
+            auto_route_sites=(mode_val == "auto_probe"),
             probe_sites=self.probe_sites.text(),
             exclude_enabled=self.split.isChecked(),
             apps_entries=self.apps.entries,
@@ -1216,11 +1242,12 @@ class VpnPage(QWidget):
         editable = (not running) and (not pending)
         self.split.setEnabled(supports_rules and editable)
         self.route_mode.setEnabled(supports_rules and editable)
-        self.adguard.setEnabled(editable)
         self.split_dns_check.setEnabled(supports_rules and editable)
-        self.adblock_check.setEnabled(supports_rules and editable)
-        self.adblock_list_combo.setEnabled(supports_rules and editable and self.adblock_check.isChecked())
-        self.adblock_whitelist_edit.setEnabled(supports_rules and editable and self.adblock_check.isChecked())
+        self.adblock_check.setEnabled(editable)
+        self.adblock_list_combo.setEnabled(editable and self.adblock_check.isChecked())
+        self.adblock_whitelist_edit.setEnabled(
+            supports_rules and editable and self._is_adblock_rules_enabled()
+        )
         self.kill_switch_check.setEnabled(supports_rules and editable)
         self.force_sites.setEnabled(supports_rules and editable)
         for widget in self.rule_widgets:
@@ -1228,8 +1255,9 @@ class VpnPage(QWidget):
         default_cnt = len(self.data.get("default_direct_sites", DEFAULT_DIRECT_SITES))
         self.default_sites.setEnabled(editable)
         self.default_sites.setToolTip(f"Текущих доменов по умолчанию: {default_cnt}")
-        self.auto_route_sites.setEnabled(supports_rules and editable)
-        self.probe_sites.setEnabled(supports_rules and editable and self.auto_route_sites.isChecked())
+        is_auto_probe = self.route_mode.currentData() == "auto_probe"
+        self.probe_sites.setVisible(is_auto_probe)
+        self.probe_sites.setEnabled(supports_rules and editable and is_auto_probe)
         self.auto_server.setEnabled(editable)
         self.btn_add_warp.setEnabled(editable)
         self.btn_paste_import.setEnabled(editable)
@@ -1410,7 +1438,7 @@ class VpnPage(QWidget):
             return
         p = self.profiles[i]
         allow_precheck = p["kind"] != "openvpn" and (p["kind"] != "awg" or sing_box_supports_awg())
-        if self.auto_route_sites.isChecked() and allow_precheck:
+        if self.route_mode.currentData() == "auto_probe" and allow_precheck:
             domains = [
                 d
                 for d in domain_suffixes(self.probe_sites.text())
@@ -1444,7 +1472,7 @@ class VpnPage(QWidget):
             "protocol": profile.get("kind"),
             "routing": self.route_mode.currentData(),
             "split": self.split.isChecked(),
-            "adguard": self.adguard.isChecked(),
+            "adguard": self._is_adguard_dns_enabled(),
         }
 
     def start_profile(self, p, automatic_sites=None):
@@ -1457,7 +1485,7 @@ class VpnPage(QWidget):
                 )
             source = Path(p["path"])
             target = source
-            if self.adguard.isChecked():
+            if self._is_adguard_dns_enabled():
                 runtime = DATA / "runtime"
                 runtime.mkdir(exist_ok=True)
                 target = runtime / source.name
@@ -1489,7 +1517,7 @@ class VpnPage(QWidget):
             args = ["--config", p["path"], "--script-security", "1"]
             raw = Path(p["path"]).read_text("utf-8-sig")
             check_openvpn(raw)
-            if self.adguard.isChecked():
+            if self._is_adguard_dns_enabled():
                 args.extend(["--pull-filter", "ignore", "dhcp-option DNS", "--pull-filter", "ignore", "dns "])
                 for server in ADGUARD_SERVERS:
                     args.extend(["--dhcp-option", "DNS", server])
@@ -1525,6 +1553,8 @@ class VpnPage(QWidget):
                 ]
             target = DATA / "active.json"
             ab_key = str(self.adblock_list_combo.currentData() or "adguard").strip().lower()
+            raw_mode = str(self.route_mode.currentData() or "full")
+            cfg_mode = "full" if raw_mode == "auto_probe" else raw_mode
             cfg_payload = config(
                 run_profile,
                 self.split.isChecked(),
@@ -1534,12 +1564,12 @@ class VpnPage(QWidget):
                 site_entries=self.sites.entries,
                 candidates=candidates,
                 automatic_sites=automatic_sites,
-                mode=self.route_mode.currentData(),
+                mode=cfg_mode,
                 force_entries=self.force_sites.entries,
-                adguard=self.adguard.isChecked(),
+                adguard=self._is_adguard_dns_enabled(),
                 split_dns=self.split_dns_check.isChecked(),
-                adblock=self.adblock_check.isChecked(),
-                adblock_lists=(ab_key,),
+                adblock=self._is_adblock_rules_enabled(),
+                adblock_lists=(ab_key,) if self._is_adblock_rules_enabled() else (),
                 adblock_whitelist=tuple(self._adblock_whitelist_list()),
                 kill_switch=self.kill_switch_check.isChecked(),
             )

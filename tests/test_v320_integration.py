@@ -27,7 +27,7 @@ from zapret_gui import windivert_guard
 
 class TestV320Integration(unittest.TestCase):
     def test_app_version_bumped(self) -> None:
-        self.assertEqual(APP_VERSION, "3.2.2")
+        self.assertEqual(APP_VERSION, "3.3.0")
 
     def test_help_and_i18n_contain_v320_entries(self) -> None:
         titles = [t for t, _ in hc.HELP_SECTIONS]
@@ -227,11 +227,28 @@ class TestV320Integration(unittest.TestCase):
             ) as m_ks_disable:
                 win = ui_mod.MainWindow()
                 try:
-                    # Troubleshooter buttons & PendingChangesBar
+                    # Troubleshooter button & PendingChangesBar (deduplicated in v3.3.0)
                     self.assertTrue(hasattr(win, "btn_home_doctor"))
-                    self.assertTrue(hasattr(win, "btn_diag_doctor"))
+                    self.assertFalse(hasattr(win, "btn_diag_doctor"))
+                    self.assertFalse(hasattr(win, "btn_ps1"))
+                    self.assertFalse(hasattr(win, "sw_home_pulse"))
+                    self.assertFalse(hasattr(win, "btn_home_pulse"))
+                    self.assertFalse(hasattr(win, "banner_reinstall"))
+                    self.assertFalse(hasattr(win, "btn_tg_chk_upd"))
+                    self.assertTrue(hasattr(win, "btn_chk_all_upd"))
+                    self.assertTrue(hasattr(win, "btn_update_tg"))
+                    self.assertTrue(hasattr(win, "chk_auto_updates"))
                     self.assertTrue(hasattr(win, "pending_bar"))
                     self.assertTrue(hasattr(win, "pending_changes"))
+
+                    # AutoStrategyDialog includes PowerShell Flowseal test radio
+                    from zapret_gui.ui_dialogs import AutoStrategyDialog
+                    adlg = AutoStrategyDialog(str(zdir), win)
+                    self.assertTrue(hasattr(adlg, "rb_ps1"))
+                    adlg.rb_ps1.setChecked(True)
+                    adlg._on_start()
+                    self.assertTrue(adlg.launch_ps1_requested)
+                    adlg.deleteLater()
 
                     # TG LAN/QR controls
                     self.assertTrue(hasattr(win, "chk_tg_lan"))
@@ -259,8 +276,10 @@ class TestV320Integration(unittest.TestCase):
                     self.assertEqual(win.ip_tiles.value(), "none")
                     self.assertEqual(win.gf_tiles.value(), "disabled")
 
-                    # VPN Pro controls
+                    # VPN Pro controls (unified AdBlock DNS & routing mode in v3.3.0)
                     vp = win.vpn_page
+                    self.assertFalse(hasattr(vp, "adguard"))
+                    self.assertFalse(hasattr(vp, "auto_route_sites"))
                     for attr in (
                         "adblock_check",
                         "adblock_list_combo",
@@ -272,15 +291,37 @@ class TestV320Integration(unittest.TestCase):
                         "btn_check_latency",
                         "btn_switch_node",
                         "btn_paste_import",
+                        "probe_sites",
                     ):
                         self.assertTrue(hasattr(vp, attr), f"Missing VpnPage.{attr}")
 
-                    # profiles.json persistence round-trip with v3.2.0 fields
+                    # Unified AdBlock DNS mode switching (sing-box filters vs AdGuard DNS server)
+                    vp.adblock_check.setChecked(True)
+                    idx_ag_dns = vp.adblock_list_combo.findData("adguard_dns")
+                    self.assertGreaterEqual(idx_ag_dns, 0)
+                    vp.adblock_list_combo.setCurrentIndex(idx_ag_dns)
+                    self.assertTrue(vp._is_adguard_dns_enabled())
+                    self.assertFalse(vp._is_adblock_rules_enabled())
+
+                    # Unified routing mode (auto_probe toggles probe_sites visibility)
+                    idx_auto = vp.route_mode.findData("auto_probe")
+                    self.assertGreaterEqual(idx_auto, 0)
+                    vp.route_mode.setCurrentIndex(idx_auto)
+                    vp.sync()
+                    self.assertFalse(vp.probe_sites.isHidden())
+                    idx_full = vp.route_mode.findData("full")
+                    vp.route_mode.setCurrentIndex(idx_full)
+                    vp.sync()
+                    self.assertTrue(vp.probe_sites.isHidden())
+
+                    # profiles.json persistence round-trip with v3.2.0 / v3.3.0 fields
                     vp.split_dns_check.setChecked(False)
                     vp.adblock_check.setChecked(True)
                     idx_oisd = vp.adblock_list_combo.findData("oisd")
                     self.assertGreaterEqual(idx_oisd, 0)
                     vp.adblock_list_combo.setCurrentIndex(idx_oisd)
+                    self.assertTrue(vp._is_adblock_rules_enabled())
+                    self.assertFalse(vp._is_adguard_dns_enabled())
                     vp.adblock_whitelist_edit.setText("bank.ru, gosuslugi.ru")
                     vp.kill_switch_check.setChecked(True)
                     vp.save()
@@ -288,6 +329,7 @@ class TestV320Integration(unittest.TestCase):
                     saved = json.loads(store_path.read_text(encoding="utf-8"))
                     self.assertFalse(saved["split_dns"])
                     self.assertTrue(saved["adblock"])
+                    self.assertFalse(saved["adguard"])
                     self.assertEqual(saved["adblock_lists"], ["oisd"])
                     self.assertEqual(saved["adblock_whitelist"], ["bank.ru", "gosuslugi.ru"])
                     self.assertTrue(saved["kill_switch"])

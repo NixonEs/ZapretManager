@@ -161,6 +161,7 @@ class AutoStrategyDialog(QDialog):
         self._worker: _BenchmarkWorker | None = None
         self._results: list[bk.StrategyBenchResult] = []
         self.selected_strategy: str = ""
+        self.launch_ps1_requested: bool = False
 
         self.setWindowTitle("Автоподбор лучшей стратегии Zapret")
         self.resize(780, 560)
@@ -176,13 +177,15 @@ class AutoStrategyDialog(QDialog):
         info.setObjectName("MutedText")
         lay.addWidget(info)
 
-        mode_row = QHBoxLayout()
+        mode_row = QVBoxLayout()
+        mode_row.setSpacing(6)
         self.rb_quick = QRadioButton("Быстрый подбор (топ-10 стратегий, ~40 сек)")
         self.rb_quick.setChecked(True)
         self.rb_full = QRadioButton("Полный подбор (все 24 стратегии, ~2–3 мин)")
+        self.rb_ps1 = QRadioButton("Консольный тест Flowseal (PowerShell / DPI 16–20)")
         mode_row.addWidget(self.rb_quick)
         mode_row.addWidget(self.rb_full)
-        mode_row.addStretch()
+        mode_row.addWidget(self.rb_ps1)
         lay.addLayout(mode_row)
 
         prog_row = QHBoxLayout()
@@ -231,6 +234,10 @@ class AutoStrategyDialog(QDialog):
         lay.addLayout(btns)
 
     def _on_start(self) -> None:
+        if self.rb_ps1.isChecked():
+            self.launch_ps1_requested = True
+            self.accept()
+            return
         strategies = bk.select_benchmark_strategies(self._zdir, full=self.rb_full.isChecked())
         if not strategies:
             QMessageBox.warning(self, "Стратегии", "Не найдено ни одного .bat файла стратегии.")
