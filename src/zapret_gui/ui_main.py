@@ -3790,12 +3790,30 @@ class MainWindow(QMainWindow):
 
     def _on_tg_open_qr_dialog(self) -> None:
         tcfg = tg.load_tg_config()
+
+        def _enable_lan_from_dialog(
+            cfg_dict: dict[str, Any],
+        ) -> tuple[bool, str, Optional[dict[str, Any]]]:
+            ok, msg = tg.enable_lan_mode(
+                cfg_dict,
+                exe_path=self.cfg.tg_proxy_exe,
+                restart_if_running=True,
+                start_if_stopped=True,
+            )
+            self.log(msg)
+            self.show_toast(msg, "ok" if ok else "warn", 5000)
+            self._refresh_tg_tab()
+            return ok, msg, tg.load_tg_config()
+
         dlg = tg_lan.TgLanQrDialog(
             tcfg,
             exe_path=self.cfg.tg_proxy_exe,
             on_open_firewall=tg_lan.ensure_tg_firewall_rule,
+            on_enable_lan=_enable_lan_from_dialog,
             parent=self,
         )
+        if self.cfg.language != "ru":
+            translate_widgets(dlg, self.cfg.language)
         dlg.exec()
 
     def _on_tg_open_logfile(self) -> None:

@@ -433,6 +433,221 @@ class TestTgLanHelpers(unittest.TestCase):
             bound = tg.get_tg_listening_addresses([1234], 1080)
         self.assertEqual(bound, ["127.0.0.1"])
 
+    def test_get_local_lan_entries_labels_and_filtering(self) -> None:
+        fake_addrs = {
+            "vEthernet (WSL (Hyper-V firewall))": [SimpleNamespace(family=socket.AF_INET, address="192.168.64.1")],
+            "vgate0": [SimpleNamespace(family=socket.AF_INET, address="172.30.231.248")],
+            "Ethernet": [SimpleNamespace(family=socket.AF_INET, address="192.168.31.248")],
+            "Беспроводная сеть 2": [SimpleNamespace(family=socket.AF_INET, address="192.168.31.204")],
+        }
+        fake_stats = {k: SimpleNamespace(isup=True) for k in fake_addrs}
+        with (
+            patch.object(tg_lan.psutil, "net_if_addrs", return_value=fake_addrs),
+            patch.object(tg_lan.psutil, "net_if_stats", return_value=fake_stats),
+            patch.object(tg_lan, "_detect_primary_outbound_ip", return_value="192.168.31.248"),
+        ):
+            entries = tg_lan.get_local_lan_entries()
+        self.assertEqual(
+            entries,
+            [
+                ("192.168.31.248", "Ethernet"),
+                ("192.168.31.204", "Wi-Fi (Беспроводная сеть 2)"),
+            ],
+        )
+
+    def test_is_tg_firewall_rule_present_en_and_ru(self) -> None:
+        en_ok = (
+            "Rule Name:                            ZapretManager TG Proxy LAN\n"
+            "Enabled:                              Yes\n"
+            "Action:                               Allow\n"
+            "LocalPort:                            1443\n"
+        )
+        ru_ok = (
+            "Имя правила:                          ZapretManager TG Proxy LAN\n"
+            "Включено:                             Да\n"
+            "Действие:                             Разрешить\n"
+            "Локальный порт:                       1080, 1443\n"
+        )
+        wrong_port = (
+            "Rule Name:                            ZapretManager TG Proxy LAN\n"
+            "Enabled:                              Yes\n"
+            "Action:                               Allow\n"
+            "LocalPort:                            1080\n"
+        )
+        disabled_rule = (
+            "Rule Name:                            ZapretManager TG Proxy LAN\n"
+            "Enabled:                              No\n"
+            "Action:                               Allow\n"
+            "LocalPort:                            1443\n"
+        )
+        cases = [
+            (0, en_ok, "", True),
+            (0, ru_ok, "", True),
+            (0, wrong_port, "", False),
+            (0, disabled_rule, "", False),
+            (1, "No rules match the specified criteria.", "", False),
+        ]
+        for rc, out, err, expected in cases:
+            with self.subTest(expected=expected, out_head=out[:25]):
+                proc = subprocess.CompletedProcess(args=[], returncode=rc, stdout=out, stderr=err)
+                with patch.object(tg_lan.subprocess, "run", return_value=proc):
+                    ok, _ = tg_lan.is_tg_firewall_rule_present(1443)
+                self.assertIs(ok, expected)
+
+    def test_inspect_tg_lan_readiness_states(self) -> None:
+        from zapret_gui import tg_proxy as tg
+
+        # Stopped proxy -> TCP test must not run
+        with (
+            patch.object(tg, "get_tg_pids", return_value=[]),
+            patch.object(tg_lan, "is_tg_firewall_rule_present", return_value=(False, "missing")),
+            patch.object(tg_lan, "check_lan_tcp_reachable") as m_tcp,
+        ):
+            st = tg_lan.inspect_tg_lan_readiness({"host": "0.0.0.0", "port": 1443}, lan_ip="192.168.31.204")
+        self.assertFalse(st.proxy_running)
+        self.assertFalse(st.ready)
+        m_tcp.assert_not_called()
+
+        # Bound to 127.0.0.1 only -> TCP test must not run
+        with (
+            patch.object(tg, "get_tg_pids", return_value=[(100, "x.exe")]),
+            patch.object(tg, "get_tg_listening_addresses", return_value=["127.0.0.1"]),
+            patch.object(tg_lan, "is_tg_firewall_rule_present", return_value=(True, "ok")),
+            patch.object(tg_lan, "check_lan_tcp_reachable") as m_tcp,
+        ):
+            st = tg_lan.inspect_tg_lan_readiness({"host": "127.0.0.1", "port": 1443}, lan_ip="192.168.31.204")
+        self.assertTrue(st.proxy_running)
+        self.assertFalse(st.listening_lan)
+        self.assertFalse(st.ready)
+        m_tcp.assert_not_called()
+
+        # Bound to 0.0.0.0 + FW ok + TCP ok -> ready
+        with (
+            patch.object(tg, "get_tg_pids", return_value=[(100, "x.exe")]),
+            patch.object(tg, "get_tg_listening_addresses", return_value=["0.0.0.0"]),
+            patch.object(tg_lan, "is_tg_firewall_rule_present", return_value=(True, "ok")),
+            patch.object(tg_lan, "check_lan_tcp_reachable", return_value=True) as m_tcp,
+        ):
+            st = tg_lan.inspect_tg_lan_readiness({"host": "0.0.0.0", "port": 1443}, lan_ip="192.168.31.204")
+        self.assertTrue(st.ready)
+        m_tcp.assert_called_once_with("192.168.31.204", 1443)
+
+    def test_enable_lan_mode_start_if_stopped(self) -> None:
+        import json
+        import tempfile
+        from zapret_gui import tg_proxy as tg
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            cfg_path = tdir / "config.json"
+            exe_path = tdir / "TgWsProxy_windows.exe"
+            exe_path.write_bytes(b"MZ")
+            cfg = {"host": "127.0.0.1", "port": 1443, "secret": "0123456789abcdef0123456789abcdef"}
+            with (
+                patch.object(tg_lan, "ensure_tg_firewall_rule", return_value=(True, "FW OK")),
+                patch.object(tg, "get_tg_pids", return_value=[]),
+                patch.object(tg, "start_tg_proxy", return_value=(True, "Started")) as m_start,
+            ):
+                ok, msg = tg.enable_lan_mode(
+                    cfg,
+                    config_path=cfg_path,
+                    exe_path=str(exe_path),
+                    restart_if_running=True,
+                    start_if_stopped=True,
+                )
+            self.assertTrue(ok, msg)
+            self.assertIn("Started", msg)
+            m_start.assert_called_once_with(str(exe_path))
+            saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["host"], "0.0.0.0")
+
+    def test_tg_lan_qr_dialog_wizard_checks_fix_and_manual_copy(self) -> None:
+        from PySide6.QtGui import QGuiApplication
+
+        cfg = {
+            "host": "127.0.0.1",
+            "port": 1443,
+            "secret": "0123456789abcdef0123456789abcdef",
+        }
+        state = {"ready": False}
+        fix_calls: list[dict[str, object]] = []
+
+        def _fake_check(c: dict[str, object], ip: str) -> tg_lan.TgLanCheckStatus:
+            if state["ready"]:
+                return tg_lan.TgLanCheckStatus(
+                    proxy_running=True,
+                    listening_lan=True,
+                    cfg_host_lan=True,
+                    firewall_ok=True,
+                    firewall_detail="ok",
+                    tcp_reachable=True,
+                    bound_addresses=["0.0.0.0"],
+                    port=int(c["port"]),
+                    lan_ip=ip,
+                )
+            return tg_lan.TgLanCheckStatus(
+                proxy_running=True,
+                listening_lan=False,
+                cfg_host_lan=False,
+                firewall_ok=False,
+                firewall_detail="missing",
+                tcp_reachable=False,
+                bound_addresses=["127.0.0.1"],
+                port=int(c["port"]),
+                lan_ip=ip,
+            )
+
+        def _fake_enable(c: dict[str, object]) -> tuple[bool, str, dict[str, object]]:
+            fix_calls.append(dict(c))
+            state["ready"] = True
+            updated = dict(c)
+            updated["host"] = "0.0.0.0"
+            return True, "LAN enabled", updated
+
+        entries = [
+            ("192.168.31.248", "Ethernet"),
+            ("192.168.31.204", "Wi-Fi (Беспроводная сеть 2)"),
+        ]
+        with (
+            patch.object(tg_lan, "get_local_lan_ips", return_value=[ip for ip, _ in entries]),
+            patch.object(tg_lan, "get_local_lan_entries", return_value=entries),
+        ):
+            dlg = tg_lan.TgLanQrDialog(
+                cfg,
+                exe_path=r"C:\missing\TgWsProxy_windows.exe",
+                on_enable_lan=_fake_enable,
+                check_readiness=_fake_check,
+                is_admin=True,
+            )
+            self.assertEqual(dlg.ip_combo.itemText(0), "192.168.31.248  ·  Ethernet")
+            self.assertEqual(dlg.ip_combo.itemText(1), "192.168.31.204  ·  Wi-Fi (Беспроводная сеть 2)")
+            self.assertIn("server=192.168.31.248", dlg.uri_edit.text())
+            self.assertEqual(dlg.edit_manual_host.text(), "192.168.31.248")
+            self.assertEqual(dlg.edit_manual_port.text(), "1443")
+            self.assertEqual(dlg.edit_manual_secret.text(), "dd0123456789abcdef0123456789abcdef")
+
+            cb = QGuiApplication.clipboard()
+            dlg.btn_copy_host.click()
+            self.assertEqual(cb.text(), "192.168.31.248")
+            dlg.btn_copy_port.click()
+            self.assertEqual(cb.text(), "1443")
+            dlg.btn_copy_secret.click()
+            self.assertEqual(cb.text(), "dd0123456789abcdef0123456789abcdef")
+
+            dlg.ip_combo.setCurrentIndex(1)
+            self.assertIn("server=192.168.31.204", dlg.uri_edit.text())
+            self.assertEqual(dlg.edit_manual_host.text(), "192.168.31.204")
+
+            self.assertFalse(dlg.btn_fix_lan.isHidden())
+            self.assertTrue(dlg.lbl_ready_badge.isHidden())
+
+            dlg.btn_fix_lan.click()
+            self.assertEqual(len(fix_calls), 1)
+            self.assertTrue(dlg.btn_fix_lan.isHidden())
+            self.assertFalse(dlg.lbl_ready_badge.isHidden())
+            self.assertIn("LAN enabled", dlg.lbl_fw_status.text())
+            dlg.close()
+
 
 if __name__ == "__main__":
     unittest.main()

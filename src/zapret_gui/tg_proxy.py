@@ -228,6 +228,7 @@ def enable_lan_mode(
     config_path: Path = TG_CONFIG_FILE,
     exe_path: str = "",
     restart_if_running: bool = True,
+    start_if_stopped: bool = False,
 ) -> tuple[bool, str]:
     from . import tg_lan
 
@@ -241,9 +242,9 @@ def enable_lan_mode(
 
     restart_note = ""
     ok_restart = True
-    if restart_if_running:
+    if restart_if_running or start_if_stopped:
         pids_info = get_tg_pids()
-        if pids_info:
+        if pids_info and restart_if_running:
             running_exe = next((p_exe for _, p_exe in pids_info if p_exe), "")
             target_exe = exe_path or running_exe
             if target_exe and Path(target_exe).is_file():
@@ -252,6 +253,13 @@ def enable_lan_mode(
             else:
                 ok_restart = False
                 restart_note = " Перезапустите TG WS Proxy вручную, чтобы применить 0.0.0.0."
+        elif not pids_info and start_if_stopped:
+            if exe_path and Path(exe_path).is_file():
+                ok_restart, msg_s = start_tg_proxy(exe_path)
+                restart_note = f" {msg_s}"
+            else:
+                ok_restart = False
+                restart_note = " Запустите TG WS Proxy, чтобы применить 0.0.0.0."
 
     if ok_fw and ok_restart:
         return True, f"Раздача по Wi-Fi (0.0.0.0:{port}) включена. {msg_fw}{restart_note}"
