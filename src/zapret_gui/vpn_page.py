@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import backend as bk
+from . import dpapi
 from . import vpn_killswitch
 from . import vpn_latency
 from . import warp_client
@@ -118,6 +119,10 @@ def _migrate_legacy_vpn_data() -> None:
         return
     try:
         DATA.mkdir(parents=True, exist_ok=True)
+        try:
+            dpapi.restrict_path_acl(DATA)
+        except Exception:
+            pass
         for item in LEGACY_DATA.iterdir():
             if item.is_file() and item.suffix.lower() in (".ovpn", ".conf"):
                 dst = DATA / item.name
@@ -137,7 +142,8 @@ def _migrate_legacy_vpn_data() -> None:
                     if p_str and p_str.lower().startswith(legacy_prefix.lower()):
                         rel = Path(p_str).name
                         prof["path"] = str(DATA / rel)
-            atomic_write_text(STORE, json.dumps(parsed, ensure_ascii=False, indent=2), encoding="utf-8")
+            protected = dpapi.protect_json_secrets(parsed)
+            atomic_write_text(STORE, json.dumps(protected, ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError:
         pass
 
@@ -441,8 +447,12 @@ class VpnPage(QWidget):
         self._import_buttons: list[QPushButton] = []
         self.proc = QProcess(self)
         self.proc.finished.connect(self.finished)
-        self.proc.errorOccurred.connect(lambda _: self.status.setText("Ошибка запуска VPN"))
+        self.proc.errorOccurred.connect(self._on_proc_error)
         DATA.mkdir(parents=True, exist_ok=True)
+        try:
+            dpapi.restrict_path_acl(DATA)
+        except Exception:
+            pass
         _migrate_legacy_vpn_data()
 
         loaded_data = {}
@@ -450,7 +460,7 @@ class VpnPage(QWidget):
             try:
                 raw_json = json.loads(STORE.read_text("utf-8"))
                 if isinstance(raw_json, dict):
-                    loaded_data = raw_json
+                    loaded_data = dpapi.unprotect_json_secrets(raw_json)
             except (OSError, ValueError):
                 loaded_data = {}
         self.data = loaded_data
@@ -1266,7 +1276,13 @@ class VpnPage(QWidget):
             active_awg=self.awg,
             recent_profiles=list(self._recent_profile_ids[:10]),
         )
-        atomic_write_text(STORE, json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            DATA.mkdir(parents=True, exist_ok=True)
+            dpapi.restrict_path_acl(DATA)
+        except Exception:
+            pass
+        protected = dpapi.protect_json_secrets(self.data)
+        atomic_write_text(STORE, json.dumps(protected, ensure_ascii=False, indent=2), encoding="utf-8")
         self.sync()
 
     def sync(self):
@@ -1502,6 +1518,7 @@ class VpnPage(QWidget):
             if hasattr(self.owner, "_notify_watchdog_intentional"):
                 self.owner._notify_watchdog_intentional("vpn", False)
             self._switch_target_profile = None
+            self.clear_credentials()
             pid = self.proc.processId()
             self.proc.terminate()
             self.status.setText("Останавливается VPN…")
@@ -1742,9 +1759,13 @@ class VpnPage(QWidget):
         self.owner.show_toast(message, "ok" if ok else "warn", 4500)
         self.sync()
 
+    def _on_proc_error(self, _error):
+        self.clear_credentials()
+        self.status.setText("Ошибка запуска VPN")
+
     def clear_credentials(self):
         if self.credential_file:
-            self.credential_file.unlink(missing_ok=True)
+            dpapi.secure_delete_file(self.credential_file)
             self.credential_file = None
 
     def finished(self, code, *_):
