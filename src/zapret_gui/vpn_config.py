@@ -3,6 +3,7 @@ import configparser
 import ipaddress
 import json
 import re
+import subprocess
 from urllib.parse import parse_qs, unquote, urlsplit
 
 
@@ -919,6 +920,91 @@ def awg_adguard(raw):
     return raw[:start] + "\nDNS = " + ", ".join(ADGUARD_SERVERS) + "\n" + interface.lstrip("\r\n") + raw[end:]
 
 
+VPN_MIXED_FIREWALL_RULE = "ZapretManager VPN Mixed LAN"
+
+
+def _validate_mixed_port(port) -> int:
+    if isinstance(port, bool) or not isinstance(port, int):
+        raise ValueError("Порт mixed-прокси должен быть целым числом от 1024 до 65535.")
+    if not (1024 <= port <= 65535):
+        raise ValueError(f"Недопустимый порт mixed-прокси: {port}. Ожидается значение 1024–65535.")
+    return port
+
+
+def ensure_vpn_mixed_firewall_rule(port: int) -> tuple[bool, str]:
+    """Create (or replace) the Windows Firewall rule allowing TCP ``port`` on local subnet."""
+    try:
+        valid_port = _validate_mixed_port(port)
+    except ValueError as exc:
+        return False, str(exc)
+
+    from . import tg_lan
+
+    try:
+        # Remove previous rule first so changing port replaces it instead of duplicating.
+        tg_lan._run_netsh(
+            [
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                f"name={VPN_MIXED_FIREWALL_RULE}",
+            ]
+        )
+        rc, out, err = tg_lan._run_netsh(
+            [
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                f"name={VPN_MIXED_FIREWALL_RULE}",
+                "dir=in",
+                "action=allow",
+                "protocol=TCP",
+                f"localport={valid_port}",
+                "remoteip=localsubnet",
+                "profile=private,public",
+            ]
+        )
+    except subprocess.TimeoutExpired:
+        return False, "Превышено время ожидания ответа netsh.exe."
+    except Exception as exc:
+        return False, f"Ошибка запуска netsh.exe: {exc}"
+
+    if rc == 0:
+        return True, (
+            f"Правило «{VPN_MIXED_FIREWALL_RULE}» добавлено: "
+            f"входящий TCP {valid_port} (только локальная подсеть)."
+        )
+    detail = err or out or f"код {rc}"
+    return False, f"Не удалось добавить правило Брандмауэра Windows: {detail}"
+
+
+def remove_vpn_mixed_firewall_rule() -> tuple[bool, str]:
+    """Remove the ``ZapretManager VPN Mixed LAN`` Windows Firewall rule if present."""
+    from . import tg_lan
+
+    try:
+        rc, out, err = tg_lan._run_netsh(
+            [
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                f"name={VPN_MIXED_FIREWALL_RULE}",
+            ]
+        )
+    except subprocess.TimeoutExpired:
+        return False, "Превышено время ожидания ответа netsh.exe."
+    except Exception as exc:
+        return False, f"Ошибка запуска netsh.exe: {exc}"
+
+    combined = f"{out} {err}".strip()
+    if rc == 0 or tg_lan._is_rule_not_found_output(combined):
+        return True, f"Правило «{VPN_MIXED_FIREWALL_RULE}» удалено (или не существовало)."
+    return False, f"Не удалось удалить правило Брандмауэра Windows: {combined or f'код {rc}'}"
+
+
 def config(
     profile,
     split,
@@ -937,7 +1023,12 @@ def config(
     adblock_lists: tuple[str, ...] = ("adguard",),
     adblock_whitelist: tuple[str, ...] = (),
     kill_switch: bool = False,
+    mixed_proxy: bool = False,
+    mixed_port: int = 10808,
+    mixed_lan: bool = False,
 ):
+    if mixed_proxy:
+        mixed_port = _validate_mixed_port(mixed_port)
     wg = profile["kind"] in ("wireguard", "awg")
     rules = []
     domains: list[str] = []
@@ -954,7 +1045,9 @@ def config(
             except ValueError:
                 (domains if entry["suffix"] else exact).extend(domain_suffixes(value))
         if domains or exact:
-            rules.extend([{"action": "sniff", "timeout": "300ms"}, {"protocol": "dns", "action": "hijack-dns"}])
+            rules.append({"action": "sniff", "timeout": "300ms"})
+            if not mixed_proxy:
+                rules.append({"protocol": "dns", "action": "hijack-dns"})
         for field, items in (("process_name", values(apps)), ("ip_cidr", cidrs), ("domain_suffix", domains), ("domain", exact)):
             if field == "ip_cidr":
                 for cidr in items:
@@ -974,11 +1067,11 @@ def config(
             (forced if entry["suffix"] else force_exact).extend(domain_suffixes(entry["value"]))
     if smart or adguard or forced or force_exact or force_ips or split_dns or adblock:
         rules = [rule for rule in rules if rule["action"] not in ("sniff", "hijack-dns")]
-        rules[:0] = [
-            {"action": "sniff", "timeout": "300ms"},
-            {"protocol": "dns", "action": "hijack-dns"},
-            {"ip_is_private": True, "action": "route", "outbound": "direct"},
-        ]
+        prefix = [{"action": "sniff", "timeout": "300ms"}]
+        if not mixed_proxy:
+            prefix.append({"protocol": "dns", "action": "hijack-dns"})
+        prefix.append({"ip_is_private": True, "action": "route", "outbound": "direct"})
+        rules[:0] = prefix
     if smart:
         rules.append({"domain_suffix": ["ru", "xn--p1ai"], "action": "route", "outbound": "direct"})
     for field, selectors in (("domain_suffix", forced), ("domain", force_exact), ("ip_cidr", force_ips)):
@@ -1097,18 +1190,27 @@ def config(
     if rule_sets:
         route["rule_set"] = rule_sets
 
-    tun_inbound: dict = dict(
-        type="tun",
-        tag="tun-in",
-        interface_name="ZapretManager",
-        address=["172.29.252.1/30", "fd76:3831::1/126"],
-        auto_route=True,
-    )
-    if kill_switch:
-        tun_inbound["strict_route"] = True
+    if mixed_proxy:
+        inbound: dict = {
+            "type": "mixed",
+            "tag": "mixed-in",
+            "listen": "0.0.0.0" if mixed_lan else "127.0.0.1",
+            "listen_port": int(mixed_port),
+            "set_system_proxy": False,
+        }
+    else:
+        inbound = dict(
+            type="tun",
+            tag="tun-in",
+            interface_name="ZapretManager",
+            address=["172.29.252.1/30", "fd76:3831::1/126"],
+            auto_route=True,
+        )
+        if kill_switch:
+            inbound["strict_route"] = True
 
     cfg = dict(
-        inbounds=[tun_inbound],
+        inbounds=[inbound],
         outbounds=[dict(type="direct", tag="direct")],
         route=route,
         dns=dns,
@@ -1116,9 +1218,10 @@ def config(
     if wg:
         if not any(ipaddress.ip_interface(address).version == 6 for address in profile["node"]["address"]):
             cfg["dns"]["strategy"] = "ipv4_only"
-            if not any(rule["action"] == "hijack-dns" for rule in rules):
+            if not mixed_proxy and not any(rule["action"] == "hijack-dns" for rule in rules):
                 rules.insert(0, {"protocol": "dns", "action": "hijack-dns"})
-        cfg["inbounds"][0]["mtu"] = profile["node"].get("mtu", 1280)
+        if not mixed_proxy:
+            cfg["inbounds"][0]["mtu"] = profile["node"].get("mtu", 1280)
         cfg["endpoints"] = [profile["node"]]
     elif len(candidates) > 1:
         nodes = [{**candidate["node"], "tag": f"candidate-{i}"} for i, candidate in enumerate(candidates)]
