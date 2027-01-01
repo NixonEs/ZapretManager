@@ -127,6 +127,10 @@ ENGLISH = {
     "Настроить / QR": "Setup / QR",
     "Запустить YouTube по Wi-Fi": "Start YouTube over Wi-Fi",
     "Остановить YouTube по Wi-Fi": "Stop YouTube over Wi-Fi",
+    "Резервная копия и обмен настройками": "Backup and sharing",
+    "Экспорт бэкапа (.zip)": "Export backup (.zip)",
+    "Импорт бэкапа (.zip)": "Import backup (.zip)",
+    "Очистить секреты и VPN-ключи (для отправки другу)": "Strip secrets and VPN keys (safe to share)",
 }
 
 TATAR = {
@@ -247,6 +251,10 @@ TATAR = {
     "Настроить / QR": "Көйләү / QR",
     "Запустить YouTube по Wi-Fi": "Wi-Fi аша YouTube-ны кабызу",
     "Остановить YouTube по Wi-Fi": "Wi-Fi аша YouTube-ны туктату",
+    "Резервная копия и обмен настройками": "Резерв күчермә һәм көйләүләр алмашу",
+    "Экспорт бэкапа (.zip)": "Бэкапны экспортлау (.zip)",
+    "Импорт бэкапа (.zip)": "Бэкапны импортлау (.zip)",
+    "Очистить секреты и VPN-ключи (для отправки другу)": "Серләрне һәм VPN ачкычларын чистарту (дуска җибәрү өчен)",
 }
 
 TRANSLATIONS = {"en": ENGLISH, "tt": TATAR}

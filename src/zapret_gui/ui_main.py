@@ -22,6 +22,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -52,6 +53,7 @@ from PySide6.QtWidgets import (
 
 from . import APP_VERSION
 from . import backend as bk
+from . import backup_zip
 from . import lan_proxy as lp
 from . import metrics as mt
 from . import tg_lan
@@ -59,6 +61,7 @@ from . import tg_proxy as tg
 from . import watchdog as wd
 from .config import (
     AppConfig,
+    CONFIG_PATH,
     SAFE_SYSTEM_ZAPRET_DIR,
     get_bundled_zapret_dir,
     is_path_risky_for_service,
@@ -878,6 +881,23 @@ class MainWindow(QMainWindow):
         net_btns.addStretch()
         auto_card.root.addLayout(net_btns)
         lay.addWidget(auto_card)
+
+        backup_card = Card()
+        backup_card.add_header(
+            "Резервная копия и обмен настройками",
+            "Экспорт и импорт app_config.json, пользовательских списков и (при желании) профилей VPN в ZIP.",
+        )
+        backup_btns = QHBoxLayout()
+        backup_btns.setSpacing(8)
+        self.btn_export_backup = QPushButton("Экспорт бэкапа (.zip)")
+        self.btn_export_backup.clicked.connect(self._on_export_backup)
+        self.btn_import_backup = QPushButton("Импорт бэкапа (.zip)")
+        self.btn_import_backup.clicked.connect(self._on_import_backup)
+        backup_btns.addWidget(self.btn_export_backup)
+        backup_btns.addWidget(self.btn_import_backup)
+        backup_btns.addStretch()
+        backup_card.root.addLayout(backup_btns)
+        lay.addWidget(backup_card)
 
         pending_hint = QLabel(
             "Изменения YouTube WS, IPSet и Game Filter автоматически собираются в панели "
@@ -2212,6 +2232,60 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
     # ------------------------------------------------------------------ Helpers
+    def _on_export_backup(self) -> None:
+        box = QMessageBox(self)
+        box.setWindowTitle("Экспорт бэкапа (.zip)")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText("Сохранить резервную копию настроек в ZIP-архив?")
+        chk_strip = QCheckBox("Очистить секреты и VPN-ключи (для отправки другу)")
+        chk_strip.setChecked(True)
+        box.setCheckBox(chk_strip)
+        box.setStandardButtons(
+            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel
+        )
+        box.setDefaultButton(QMessageBox.StandardButton.Ok)
+        if box.exec() != QMessageBox.StandardButton.Ok:
+            return
+        strip_secrets = chk_strip.isChecked()
+        dest_str, _ = QFileDialog.getSaveFileName(
+            self,
+            "Экспорт бэкапа (.zip)",
+            "ZapretManager-backup.zip",
+            "ZIP (*.zip)",
+        )
+        if not dest_str:
+            return
+        ok, msg = backup_zip.export_backup_zip(
+            Path(dest_str),
+            app_config_path=CONFIG_PATH,
+            zapret_dir=self.cfg.zapret_dir,
+            vpn_profiles_path=VPN_DATA / "profiles.json",
+            strip_secrets=strip_secrets,
+        )
+        self.show_toast(msg, "success" if ok else "error")
+        self.log(msg)
+
+    def _on_import_backup(self) -> None:
+        src_str, _ = QFileDialog.getOpenFileName(
+            self,
+            "Импорт бэкапа (.zip)",
+            "",
+            "ZIP (*.zip)",
+        )
+        if not src_str:
+            return
+        ok, msg = backup_zip.import_backup_zip(
+            Path(src_str),
+            app_config_path=CONFIG_PATH,
+            zapret_dir=self.cfg.zapret_dir,
+            vpn_profiles_path=VPN_DATA / "profiles.json",
+        )
+        if ok:
+            self.cfg = load_config(CONFIG_PATH)
+            self.refresh_all()
+        self.show_toast(msg, "success" if ok else "error")
+        self.log(msg)
+
     def log(self, text: str) -> None:
         ts = datetime.datetime.now().strftime("%H:%M:%S")
         self.log_drawer.append_entry(f"[{ts}] {text}")
