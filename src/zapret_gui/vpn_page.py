@@ -46,6 +46,7 @@ from . import backend as bk
 from . import dpapi
 from . import vpn_killswitch
 from . import vpn_latency
+from . import vpn_subs
 from . import warp_client
 from .config import atomic_write_text, get_app_dir
 from .exception_list import ExceptionList
@@ -316,7 +317,7 @@ def download_sing_box_from_github() -> tuple[bool, str]:
     return True, f"Ядро sing-box-lx ({ver_clean}) установлено в {target}."
 
 
-def download(url):
+def download_with_meta(url) -> tuple[list[dict], int, dict[str, Any]]:
     if not _is_safe_public_https_url(url):
         raise ValueError("Для подписки нужен публичный HTTPS-адрес")
     request = urllib.request.Request(
@@ -331,11 +332,18 @@ def download(url):
         urllib.request.build_opener(urllib.request.ProxyHandler({}), _SafeSubRedirectHandler()),
     )
     data = None
+    resp_headers: dict[str, str] = {}
     last_exc = None
     for opener in openers:
         try:
             with opener.open(request, timeout=20) as response:
                 data = response.read(4_000_001)
+                headers_obj = getattr(response, "headers", None)
+                if headers_obj is not None:
+                    for key in ("Subscription-Userinfo", "Profile-Title"):
+                        val = headers_obj.get(key)
+                        if val:
+                            resp_headers[key.lower()] = str(val).strip()
             break
         except urllib.error.HTTPError as exc:
             raise ValueError(
@@ -351,7 +359,25 @@ def download(url):
         raise ValueError(f"Сервер подписки недоступен ({last_exc})") from None
     if len(data) > 4_000_000:
         raise ValueError("Подписка превышает 4 МБ")
-    return parse_multi_import(data.decode("utf-8-sig"))
+    profiles, skipped = parse_multi_import(data.decode("utf-8-sig"))
+    userinfo = vpn_subs.parse_subscription_userinfo(resp_headers.get("subscription-userinfo", ""))
+    title = vpn_subs.decode_profile_title(resp_headers.get("profile-title", ""))
+    import time as _time
+    meta: dict[str, Any] = vpn_subs.SubscriptionInfo(
+        url=str(url),
+        upload_bytes=int(userinfo.get("upload", 0)),
+        download_bytes=int(userinfo.get("download", 0)),
+        total_bytes=int(userinfo.get("total", 0)),
+        expire_ts=userinfo.get("expire"),
+        updated_at=_time.time(),
+        title=title,
+    ).to_dict()
+    return profiles, skipped, meta
+
+
+def download(url):
+    profiles, skipped, _meta = download_with_meta(url)
+    return profiles, skipped
 
 
 def _resolve_profile_server_ips(profile: dict) -> list[str]:
@@ -465,6 +491,13 @@ class VpnPage(QWidget):
                 loaded_data = {}
         self.data = loaded_data
 
+        raw_sub_meta = self.data.get("sub_meta")
+        self._sub_meta: dict[str, dict[str, Any]] = (
+            dict(raw_sub_meta) if isinstance(raw_sub_meta, dict) else {}
+        )
+        self.data["sub_meta"] = self._sub_meta
+        self._auto_refresh_in_flight: set[str] = set()
+        self._mixed_proxy_endpoint: str = ""
         raw_recent = self.data.get("recent_profiles")
         self._recent_profile_ids: list[str] = (
             [str(x) for x in raw_recent if isinstance(x, str) and x][:10]
@@ -523,12 +556,22 @@ class VpnPage(QWidget):
         self.btn_check_latency.setMinimumHeight(34)
         self.btn_check_latency.clicked.connect(self._on_check_latency)
         active_row.addWidget(self.btn_check_latency)
+        self.btn_pick_fastest = QPushButton("⚡ Самый быстрый")
+        self.btn_pick_fastest.setMinimumHeight(34)
+        self.btn_pick_fastest.setToolTip("Выбрать доступный узел с минимальной задержкой (ms).")
+        self.btn_pick_fastest.clicked.connect(self._on_pick_fastest)
+        active_row.addWidget(self.btn_pick_fastest)
         self.btn_add_warp = QPushButton("+ Бесплатный WARP")
         self.btn_add_warp.setObjectName("SuccessBtn")
         self.btn_add_warp.setMinimumHeight(34)
         self.btn_add_warp.clicked.connect(self._on_register_warp)
         active_row.addWidget(self.btn_add_warp)
         layout.addLayout(active_row)
+        self.lbl_sub_info = QLabel()
+        self.lbl_sub_info.setWordWrap(True)
+        self.lbl_sub_info.setStyleSheet("color: #93C5FD; font-size: 12px;")
+        self.lbl_sub_info.hide()
+        layout.addWidget(self.lbl_sub_info)
         self.list = QComboBox(self)
         self.list.hide()
         self.list.addItems([p["name"] for p in self.profiles])
@@ -550,6 +593,12 @@ class VpnPage(QWidget):
             "sing-box периодически сравнивает доступность и задержку VLESS или Hysteria в выбранной подписке."
         )
         sub_group.addWidget(self.auto_server)
+        self.auto_refresh_subs_check = QCheckBox("Автообновление подписок")
+        self.auto_refresh_subs_check.setChecked(bool(self.data.get("auto_refresh_subs", False)))
+        self.auto_refresh_subs_check.setToolTip(
+            "Тихо обновляет устаревшие подписки (старше 6 часов), когда VPN отключён."
+        )
+        sub_group.addWidget(self.auto_refresh_subs_check)
         self.sub_refresh = QPushButton("Обновить подписку")
         self.sub_refresh.setMinimumHeight(40)
         self.sub_refresh.clicked.connect(lambda: self.guard(self.refresh))
@@ -667,6 +716,29 @@ class VpnPage(QWidget):
         ks_row.addWidget(self.btn_reset_killswitch)
         routing.addRow(ks_row)
 
+        mixed_row = QHBoxLayout()
+        mixed_row.setSpacing(8)
+        self.mixed_proxy_check = QCheckBox("Прокси без TUN (SOCKS5/HTTP)")
+        self.mixed_proxy_check.setChecked(bool(self.data.get("mixed_proxy", False)))
+        self.mixed_proxy_check.setToolTip(
+            "Запускает sing-box в режиме локального SOCKS5/HTTP mixed-прокси без системного TUN-адаптера."
+        )
+        self.mixed_port_edit = QLineEdit(str(self.data.get("mixed_port", "10808") or "10808"))
+        self.mixed_port_edit.setMaximumWidth(84)
+        self.mixed_port_edit.setPlaceholderText("10808")
+        self.mixed_port_edit.setToolTip("Порт mixed-прокси (1024–65535).")
+        self.mixed_lan_check = QCheckBox("Раздавать VPN по Wi-Fi (0.0.0.0)")
+        self.mixed_lan_check.setChecked(bool(self.data.get("mixed_lan", False)))
+        self.mixed_lan_check.setToolTip(
+            "Открывает порт mixed-прокси в локальной сети (0.0.0.0) и добавляет правило брандмауэра."
+        )
+        mixed_row.addWidget(self.mixed_proxy_check)
+        mixed_row.addWidget(QLabel("Порт:"))
+        mixed_row.addWidget(self.mixed_port_edit)
+        mixed_row.addWidget(self.mixed_lan_check)
+        mixed_row.addStretch()
+        routing.addRow(mixed_row)
+
         layout.addLayout(routing)
         self.lbl_rules_notice = QLabel(
             "Для профилей AmneziaWG и OpenVPN маршруты задаются внутри конфига (.conf/.ovpn). "
@@ -742,10 +814,14 @@ class VpnPage(QWidget):
             self.adblock_list_combo.currentIndexChanged,
             self.adblock_whitelist_edit.editingFinished,
             self.kill_switch_check.toggled,
+            self.mixed_proxy_check.toggled,
+            self.mixed_port_edit.editingFinished,
+            self.mixed_lan_check.toggled,
             self.route_mode.currentIndexChanged,
             self.force_sites.changed,
             self.probe_sites.editingFinished,
             self.auto_server.toggled,
+            self.auto_refresh_subs_check.toggled,
             self.list.currentIndexChanged,
             self.split.toggled,
             self.apps.changed,
@@ -760,6 +836,8 @@ class VpnPage(QWidget):
         self._refresh_singbox_status()
         self.rebuild_profiles(reveal=True)
         self.sync()
+        if self.auto_refresh_subs_check.isChecked():
+            QTimer.singleShot(1500, self.refresh_stale_subscriptions)
 
     def _refresh_singbox_status(self) -> None:
         sb = resolve_sing_box_exe()
@@ -908,6 +986,110 @@ class VpnPage(QWidget):
             busy_btn=self.btn_check_latency,
             busy_text="Проверка…",
         )
+
+    def _select_fastest_from_latency(self) -> None:
+        idx = vpn_subs.pick_fastest_profile_index(self.profiles, self._latency_map)
+        if idx is None or not (0 <= idx < len(self.profiles)):
+            msg = "Нет доступных узлов с измеренной задержкой."
+            self.status.setText(msg)
+            self.owner.log(msg)
+            self.owner.show_toast(msg, "warn", 3500)
+            return
+        prof = self.profiles[idx]
+        key = vpn_subs.profile_latency_key(prof)
+        ms = self._latency_map.get(key)
+        self.list.setCurrentIndex(idx)
+        self.rebuild_profiles(reveal=True)
+        msg = f"Выбран самый быстрый узел: {prof.get('name', '')} ({ms} ms)."
+        self.status.setText(msg)
+        self.owner.log(msg)
+        self.owner.show_toast(msg, "ok", 4000)
+
+    def _on_pick_fastest(self) -> None:
+        if not self.profiles:
+            self.owner.show_toast("Нет профилей для выбора самого быстрого узла.", "info", 3000)
+            return
+        if self._latency_map and vpn_subs.pick_fastest_profile_index(self.profiles, self._latency_map) is not None:
+            self._select_fastest_from_latency()
+            return
+        snapshot = list(self.profiles)
+
+        def _done(results: dict[str, Optional[int]]) -> None:
+            self._latency_map = dict(results)
+            self.rebuild_profiles(reveal=False)
+            self._select_fastest_from_latency()
+
+        self.owner._run_async(
+            vpn_latency.probe_nodes_latency,
+            _done,
+            snapshot,
+            busy_btn=self.btn_pick_fastest,
+            busy_text="Поиск…",
+        )
+
+    def _update_sub_info_label(self) -> None:
+        if not hasattr(self, "lbl_sub_info"):
+            return
+        index = self.list.currentIndex()
+        if not (0 <= index < len(self.profiles)):
+            self.lbl_sub_info.clear()
+            self.lbl_sub_info.hide()
+            return
+        source = str(self.profiles[index].get("source") or "").strip()
+        raw_meta = self._sub_meta.get(source) if source else None
+        if not isinstance(raw_meta, dict):
+            self.lbl_sub_info.clear()
+            self.lbl_sub_info.hide()
+            return
+        info = vpn_subs.SubscriptionInfo.from_dict(source, raw_meta)
+        summary = vpn_subs.format_subscription_summary(info)
+        self.lbl_sub_info.setText(summary)
+        self.lbl_sub_info.show()
+
+    def _parse_mixed_port(self) -> int:
+        raw = self.mixed_port_edit.text().strip() if hasattr(self, "mixed_port_edit") else "10808"
+        if not raw:
+            return 10808
+        try:
+            port = int(raw)
+        except ValueError:
+            raise ValueError("Порт mixed-прокси должен быть числом от 1024 до 65535.") from None
+        if not (1024 <= port <= 65535):
+            raise ValueError("Порт mixed-прокси должен быть в диапазоне 1024–65535.")
+        return port
+
+    @staticmethod
+    def _resolve_mixed_lan_ip() -> str:
+        try:
+            from . import tg_lan
+            entries = tg_lan.get_local_lan_entries()
+            if entries:
+                return str(entries[0][0])
+        except Exception:
+            pass
+        return "0.0.0.0"
+
+    def refresh_stale_subscriptions(self) -> None:
+        if not self.auto_refresh_subs_check.isChecked():
+            return
+        if self.is_running() or self.connecting or self.routing_probe:
+            return
+        unique_sources: list[str] = []
+        seen: set[str] = set()
+        for prof in self.profiles:
+            src = str(prof.get("source") or "").strip()
+            if src and src not in seen and _is_safe_public_https_url(src):
+                seen.add(src)
+                unique_sources.append(src)
+        for src in unique_sources:
+            if src in self._auto_refresh_in_flight:
+                continue
+            raw_meta = self._sub_meta.get(src)
+            updated_at = float(raw_meta.get("updated_at") or 0.0) if isinstance(raw_meta, dict) else 0.0
+            if not vpn_subs.is_subscription_stale(updated_at):
+                continue
+            self._auto_refresh_in_flight.add(src)
+            self.fetch(src, quiet=True)
 
     def _on_reset_killswitch(self) -> None:
         ok, msg = vpn_killswitch.disable_killswitch()
@@ -1066,7 +1248,7 @@ class VpnPage(QWidget):
                 target = self.sub_profiles if is_sub else self.file_profiles
                 if is_sub and source != last_group:
                     if source:
-                        host = urlsplit(source).hostname or "Сервер"
+                        host = urllib.parse.urlsplit(source).hostname or "Сервер"
                         sources[source] = len(sources) + 1
                         title = f"Подписка {sources[source]} · {host}"
                     else:
@@ -1262,6 +1444,11 @@ class VpnPage(QWidget):
             adblock_lists=[ab_key] if ab_rules else list(self.data.get("adblock_lists", ["adguard"])),
             adblock_whitelist=self._adblock_whitelist_list(),
             kill_switch=self.kill_switch_check.isChecked(),
+            mixed_proxy=self.mixed_proxy_check.isChecked(),
+            mixed_port=self.mixed_port_edit.text().strip() or "10808",
+            mixed_lan=self.mixed_lan_check.isChecked(),
+            auto_refresh_subs=self.auto_refresh_subs_check.isChecked(),
+            sub_meta=dict(self._sub_meta),
             route_mode=mode_val,
             force_entries=self.force_sites.entries,
             auto_server=self.auto_server.isChecked(),
@@ -1299,6 +1486,7 @@ class VpnPage(QWidget):
         index = self.list.currentIndex()
         self.home.setEnabled(not pending)
         self.active_profile.setText(tr("Выбранный профиль") + " · " + (self.list.currentText() or tr("выберите профиль")))
+        self._update_sub_info_label()
         self.update_profile_actions()
         if hasattr(self.owner, "_sync_tray_menu"):
             self.owner._sync_tray_menu()
@@ -1341,7 +1529,12 @@ class VpnPage(QWidget):
         self.adblock_whitelist_edit.setEnabled(
             supports_rules and editable and self._is_adblock_rules_enabled()
         )
-        self.kill_switch_check.setEnabled(supports_rules and editable)
+        is_mixed = self.mixed_proxy_check.isChecked()
+        self.kill_switch_check.setEnabled(supports_rules and editable and not is_mixed)
+        self.mixed_proxy_check.setEnabled(supports_rules and editable)
+        self.mixed_port_edit.setEnabled(supports_rules and editable and is_mixed)
+        self.mixed_lan_check.setEnabled(supports_rules and editable and is_mixed)
+        self.auto_refresh_subs_check.setEnabled(editable)
         self.force_sites.setEnabled(supports_rules and editable)
         for widget in self.rule_widgets:
             widget.setEnabled(supports_rules and editable and self.split.isChecked())
@@ -1370,6 +1563,7 @@ class VpnPage(QWidget):
         self.btn_switch_node.setVisible(running and not self.awg)
         self.btn_switch_node.setEnabled(can_switch)
         self.btn_check_latency.setEnabled(not pending)
+        self.btn_pick_fastest.setEnabled(not pending and bool(self.profiles))
         self.btn_reset_killswitch.setEnabled(True)
         if hasattr(self.owner, "_sync_tray_menu"):
             self.owner._sync_tray_menu()
@@ -1463,16 +1657,38 @@ class VpnPage(QWidget):
             raise ValueError("Выберите профиль из подписки")
         self.fetch(source)
 
-    def fetch(self, source):
+    def fetch(self, source, quiet=False):
         def done(result):
-            profiles, skipped = result
+            self._auto_refresh_in_flight.discard(source)
+            if isinstance(result, tuple) and len(result) == 3:
+                profiles, skipped, meta = result
+            else:
+                profiles, skipped = result
+                meta = None
             if self.proc.state() != QProcess.ProcessState.NotRunning or self.awg:
-                self.status.setText("Для изменения списка отключите VPN и повторите обновление")
+                if not quiet:
+                    self.status.setText("Для изменения списка отключите VPN и повторите обновление")
                 return
+            if isinstance(meta, dict):
+                self._sub_meta[source] = dict(meta)
+                self.data["sub_meta"] = self._sub_meta
             self.add(profiles, source)
-            self.status.setText(f"Получено {len(profiles)}, пропущено {skipped}")
+            if not quiet:
+                msg = f"Получено {len(profiles)}, пропущено {skipped}"
+                if isinstance(meta, dict):
+                    summary = vpn_subs.format_subscription_summary(
+                        vpn_subs.SubscriptionInfo.from_dict(source, meta)
+                    )
+                    if summary and summary != "Подписка без данных о квоте":
+                        msg = f"{msg} • {summary}"
+                self.status.setText(msg)
+            else:
+                self.owner.log(f"Подписка обновлена: {len(profiles)} узлов ({source})")
 
-        self.owner._run_async(download, done, source)
+        def _cleanup():
+            self._auto_refresh_in_flight.discard(source)
+
+        self.owner._run_async(download_with_meta, done, source, on_finally=_cleanup)
 
     def awg_cmd(self, *args):
         exe = PROGRAMS / "AmneziaWG" / "amneziawg.exe"
@@ -1615,6 +1831,10 @@ class VpnPage(QWidget):
             self.owner._run_async(_start_awg, _start_awg_done, on_finally=_start_awg_err)
             return
 
+        use_mixed = False
+        mixed_port = 10808
+        mixed_lan = False
+        self._mixed_proxy_endpoint = ""
         if p["kind"] == "openvpn":
             exe = PROGRAMS / "OpenVPN" / "bin" / "openvpn.exe"
             args = ["--config", p["path"], "--script-security", "1"]
@@ -1658,11 +1878,10 @@ class VpnPage(QWidget):
             ab_key = str(self.adblock_list_combo.currentData() or "adguard").strip().lower()
             raw_mode = str(self.route_mode.currentData() or "full")
             cfg_mode = "full" if raw_mode == "auto_probe" else raw_mode
-            cfg_payload = config(
-                run_profile,
-                self.split.isChecked(),
-                self.apps.text(),
-                self.networks.text(),
+            use_mixed = self.mixed_proxy_check.isChecked()
+            mixed_lan = self.mixed_lan_check.isChecked() if use_mixed else False
+            mixed_port = self._parse_mixed_port() if use_mixed else 10808
+            cfg_kwargs: dict[str, Any] = dict(
                 sites=",".join(self.data.get("default_direct_sites", DEFAULT_DIRECT_SITES)),
                 site_entries=self.sites.entries,
                 candidates=candidates,
@@ -1674,8 +1893,32 @@ class VpnPage(QWidget):
                 adblock=self._is_adblock_rules_enabled(),
                 adblock_lists=(ab_key,) if self._is_adblock_rules_enabled() else (),
                 adblock_whitelist=tuple(self._adblock_whitelist_list()),
-                kill_switch=self.kill_switch_check.isChecked(),
+                kill_switch=(False if use_mixed else self.kill_switch_check.isChecked()),
             )
+            if use_mixed:
+                cfg_kwargs.update(
+                    mixed_proxy=True,
+                    mixed_port=mixed_port,
+                    mixed_lan=mixed_lan,
+                )
+            cfg_payload = config(
+                run_profile,
+                self.split.isChecked(),
+                self.apps.text(),
+                self.networks.text(),
+                **cfg_kwargs,
+            )
+            if use_mixed:
+                display_host = self._resolve_mixed_lan_ip() if mixed_lan else "127.0.0.1"
+                self._mixed_proxy_endpoint = f"{display_host}:{mixed_port}"
+                if mixed_lan:
+                    from . import vpn_config as _vpn_cfg
+                    ensure_fw = getattr(_vpn_cfg, "ensure_vpn_mixed_firewall_rule", None)
+                    if callable(ensure_fw):
+                        ok_fw, msg_fw = ensure_fw(mixed_port)
+                        self.owner.log(msg_fw)
+                        if not ok_fw:
+                            self.owner.show_toast(msg_fw, "warn", 4500)
             atomic_write_text(target, json.dumps(cfg_payload, ensure_ascii=False, indent=2), encoding="utf-8")
             args = ["run", "-c", str(target)]
 
@@ -1686,7 +1929,7 @@ class VpnPage(QWidget):
                 self._killswitch_enabled = False
             raise ValueError("Компонент не установлен: " + str(exe))
 
-        if p["kind"] != "openvpn" and self.kill_switch_check.isChecked():
+        if p["kind"] != "openvpn" and not use_mixed and self.kill_switch_check.isChecked():
             server_ips = _resolve_profile_server_ips(run_profile)
             ok_ks, msg_ks = vpn_killswitch.enable_killswitch(server_ips, tun_interface="ZapretManager")
             if not ok_ks:
@@ -1709,7 +1952,10 @@ class VpnPage(QWidget):
         except ValueError:
             self._running_profile_index = self.list.currentIndex()
         self.connecting = True
-        self.status.setText("Запускается VPN…")
+        if self._mixed_proxy_endpoint:
+            self.status.setText(f"Запускается SOCKS5/HTTP прокси: {self._mixed_proxy_endpoint}…")
+        else:
+            self.status.setText("Запускается VPN…")
         pid = self.proc.processId()
         QTimer.singleShot(700, lambda: self.check_start_notice(p["kind"], pid))
         self.sync()
@@ -1755,6 +2001,8 @@ class VpnPage(QWidget):
 
     def finish_connecting(self, message, ok):
         self.connecting = False
+        if ok and self._mixed_proxy_endpoint:
+            message = f"Прокси готов (SOCKS5/HTTP): {self._mixed_proxy_endpoint}"
         self.status.setText(message)
         self.owner.show_toast(message, "ok" if ok else "warn", 4500)
         self.sync()
