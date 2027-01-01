@@ -98,12 +98,19 @@ def _compute_blocked_cidrs(server_nets: list) -> str:
 
 def _run_netsh(args: list[str]) -> subprocess.CompletedProcess:
     from . import backend as bk
+    from . import tg_lan
 
     cmd = [bk._system_exe("netsh.exe"), "advfirewall", "firewall", *args]
-    kwargs: dict = dict(capture_output=True, text=True, encoding="oem", errors="replace", check=False)
+    kwargs: dict = dict(capture_output=True, check=False)
     if _CREATE_NO_WINDOW:
         kwargs["creationflags"] = _CREATE_NO_WINDOW
-    return subprocess.run(cmd, **kwargs)
+    proc = subprocess.run(cmd, **kwargs)
+    return subprocess.CompletedProcess(
+        proc.args,
+        proc.returncode,
+        stdout=tg_lan._decode_console_output(proc.stdout),
+        stderr=tg_lan._decode_console_output(proc.stderr),
+    )
 
 
 def _is_elevation_error(proc: subprocess.CompletedProcess) -> bool:

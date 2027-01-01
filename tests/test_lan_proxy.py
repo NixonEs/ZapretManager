@@ -172,7 +172,38 @@ class TestLanProxyServerAndFirewall(unittest.TestCase):
             safe_port = srv_safe.get_stats().port
             self.assertGreater(safe_port, 0)
 
-            # 1. PAC endpoint honors Host IP
+            # 1a. Mobile helper page at GET /
+            with mock.patch("zapret_gui.tg_proxy.load_tg_config", return_value={}):
+                helper_resp = _raw_http_request(
+                    safe_port,
+                    b"GET / HTTP/1.1\r\nHost: 192.168.31.204:8888\r\nConnection: close\r\n\r\n",
+                )
+            helper_text = helper_resp.decode("utf-8")
+            self.assertIn("200 OK", helper_text)
+            self.assertIn("text/html; charset=utf-8", helper_text)
+            self.assertIn(f"http://192.168.31.204:{safe_port}/proxy.pac", helper_text)
+            self.assertIn("execCommand", helper_text)
+            self.assertIn("Скопировать PAC URL", helper_text)
+
+            # 1b. build_helper_html includes TG Proxy links when listening on LAN
+            html_with_tg = lp.build_helper_html(
+                "192.168.31.204",
+                8888,
+                mode="zapret_lists",
+                domain_count=42,
+                tg_cfg={
+                    "host": "0.0.0.0",
+                    "port": 1080,
+                    "secret": "0123456789abcdef0123456789abcdef",
+                },
+            )
+            self.assertIn(
+                "tg://proxy?server=192.168.31.204&amp;port=1080&amp;secret=dd0123456789abcdef0123456789abcdef",
+                html_with_tg,
+            )
+            self.assertIn("https://t.me/proxy?server=192.168.31.204", html_with_tg)
+
+            # 1c. PAC endpoint honors Host IP
             pac_resp = _raw_http_request(
                 safe_port,
                 b"GET /proxy.pac HTTP/1.1\r\nHost: 192.168.31.204:8888\r\nConnection: close\r\n\r\n",
@@ -257,11 +288,11 @@ class TestLanProxyServerAndFirewall(unittest.TestCase):
             returncode=0,
             stdout=(
                 "Имя правила:                          ZapretManager Wi-Fi Proxy LAN\n"
-                "Включено:                             Да\n"
+                "Включен:                              Да\n"
                 "Действие:                             Разрешить\n"
                 "Локальный порт:                       8888\n"
-            ),
-            stderr="",
+            ).encode("utf-8"),
+            stderr=b"",
         )
         with mock.patch.object(lp.tg_lan.subprocess, "run", return_value=ru_show):
             ok_present, _ = lp.is_lan_proxy_firewall_rule_present(8888)
@@ -309,11 +340,14 @@ class TestLanProxyDialogAndMainWindow(unittest.TestCase):
                 is_admin=True,
             )
             self.assertEqual(dlg.ip_combo.itemText(0), "192.168.31.248  ·  Ethernet")
+            self.assertEqual(dlg._current_helper_url, "http://192.168.31.248:8888/")
             self.assertEqual(dlg.pac_url_edit.text(), "http://192.168.31.248:8888/proxy.pac")
+            self.assertTrue(hasattr(dlg, "lbl_qr_hint"))
             self.assertFalse(dlg.qr_label.pixmap().isNull())
 
             dlg.ip_combo.setCurrentIndex(1)
             dlg.edit_port.setText("9090")
+            self.assertEqual(dlg._current_helper_url, "http://192.168.31.204:9090/")
             self.assertEqual(dlg.pac_url_edit.text(), "http://192.168.31.204:9090/proxy.pac")
 
             cb = QGuiApplication.clipboard()
@@ -331,7 +365,10 @@ class TestLanProxyDialogAndMainWindow(unittest.TestCase):
 
             dlg.btn_stop_proxy.click()
             self.assertFalse(dlg.btn_start_proxy.isHidden())
+            self.assertTrue(hasattr(dlg, "_stats_timer"))
+            self.assertTrue(dlg._stats_timer.isActive())
             dlg.close()
+            self.assertFalse(dlg._stats_timer.isActive())
 
     def test_mainwindow_lan_proxy_controls_and_tray(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

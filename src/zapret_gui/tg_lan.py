@@ -145,8 +145,12 @@ def _validate_port_value(port: Any) -> int:
     return port
 
 
-def build_lan_tg_proxy_url(cfg: dict[str, Any], lan_ip: Optional[str] = None) -> tuple[str, str]:
-    """Build a ``tg://proxy`` link reachable over the local Wi-Fi LAN.
+def build_lan_tg_proxy_url(
+    cfg: dict[str, Any],
+    lan_ip: Optional[str] = None,
+    scheme: str = "tg",
+) -> tuple[str, str]:
+    """Build a ``tg://proxy`` or ``https://t.me/proxy`` link reachable over the local Wi-Fi LAN.
 
     Returns ``(url, effective_ip)``. Raises ``ValueError`` if port is invalid.
     """
@@ -165,8 +169,23 @@ def build_lan_tg_proxy_url(cfg: dict[str, Any], lan_ip: Optional[str] = None) ->
     if _UNSAFE_URL_CHARS.search(secret):
         raise ValueError("Секретный ключ TG Proxy содержит недопустимые символы.")
 
-    url = f"tg://proxy?server={candidate}&port={port}&secret=dd{secret}"
+    prefix = "https://t.me/proxy" if scheme == "https" else "tg://proxy"
+    url = f"{prefix}?server={candidate}&port={port}&secret=dd{secret}"
     return url, candidate
+
+
+def _decode_console_output(data: Any) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, str):
+        return data.strip()
+    if isinstance(data, (bytes, bytearray)):
+        raw = bytes(data)
+        try:
+            return raw.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            return raw.decode("oem", errors="replace").strip()
+    return str(data).strip()
 
 
 def _run_netsh(args: list[str]) -> tuple[int, str, str]:
@@ -174,13 +193,14 @@ def _run_netsh(args: list[str]) -> tuple[int, str, str]:
     proc = subprocess.run(
         [netsh_exe, *args],
         capture_output=True,
-        text=True,
-        encoding="oem",
-        errors="replace",
         timeout=10,
         creationflags=bk.CREATE_NO_WINDOW,
     )
-    return int(proc.returncode), str(proc.stdout or "").strip(), str(proc.stderr or "").strip()
+    return (
+        int(proc.returncode),
+        _decode_console_output(proc.stdout),
+        _decode_console_output(proc.stderr),
+    )
 
 
 def _is_rule_not_found_output(text: str) -> bool:
@@ -263,7 +283,7 @@ def remove_tg_firewall_rule() -> tuple[bool, str]:
     return False, f"Не удалось удалить правило Брандмауэра Windows: {combined or f'код {rc}'}"
 
 
-_FW_ENABLED_RE = re.compile(r"(?im)^\s*(?:Enabled|Включено)\s*:\s*(.+?)\s*$")
+_FW_ENABLED_RE = re.compile(r"(?im)^\s*(?:Enabled|Включ[её]но?)\s*:\s*(.+?)\s*$")
 _FW_ACTION_RE = re.compile(r"(?im)^\s*(?:Action|Действие)\s*:\s*(.+?)\s*$")
 _FW_LOCALPORT_RE = re.compile(r"(?im)^\s*(?:LocalPort|Локальный порт)\s*:\s*(.+?)\s*$")
 _FW_BLOCK_SPLIT_RE = re.compile(r"(?im)(?=^\s*(?:Rule Name|Имя правила)\s*:)")
@@ -628,8 +648,18 @@ class TgLanQrDialog(QDialog):
         else:
             self.ip_combo.addItem("127.0.0.1", "127.0.0.1")
         self.ip_combo.currentTextChanged.connect(self._update_qr)
+        self.qr_scheme_combo = QComboBox()
+        self.qr_scheme_combo.addItem("https://t.me (камера)", "https")
+        self.qr_scheme_combo.addItem("tg://proxy (прямая)", "tg")
+        self.qr_scheme_combo.setToolTip(
+            "Стандартная камера телефона лучше открывает https://t.me/proxy"
+        )
+        self.qr_scheme_combo.currentIndexChanged.connect(
+            lambda _i: self._update_qr(self.ip_combo.currentText())
+        )
         ip_row.addWidget(ip_lbl)
         ip_row.addWidget(self.ip_combo, 1)
+        ip_row.addWidget(self.qr_scheme_combo)
         lay.addLayout(ip_row)
 
         # 4. Middle 2-column row: QR left, Manual + Steps right
@@ -771,7 +801,8 @@ class TgLanQrDialog(QDialog):
 
     def _update_qr(self, _selected_text: str) -> None:
         lan_ip = self._selected_ip()
-        url, effective_ip = build_lan_tg_proxy_url(self._cfg, lan_ip=lan_ip)
+        scheme = str(self.qr_scheme_combo.currentData() or "https")
+        url, effective_ip = build_lan_tg_proxy_url(self._cfg, lan_ip=lan_ip, scheme=scheme)
         self._current_url = url
         self.uri_edit.setText(url)
         self.uri_edit.setCursorPosition(0)

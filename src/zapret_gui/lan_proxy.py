@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import ipaddress
 import json
 import re
@@ -13,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QApplication,
@@ -189,6 +190,271 @@ def build_pac_script(
             ]
         )
     return "\n".join(lines)
+
+
+_TG_HEX_SECRET_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+
+
+def build_helper_html(
+    proxy_host: str,
+    proxy_port: int,
+    mode: str = "zapret_lists",
+    domain_count: int = 0,
+    tg_cfg: Optional[dict[str, Any]] = None,
+) -> str:
+    """Build a mobile-first dark HTML5 setup helper page served at ``GET /``."""
+    valid_host = _validate_pac_host(proxy_host)
+    valid_port = tg_lan._validate_port_value(proxy_port)
+    safe_mode = "all" if mode == "all" else "zapret_lists"
+    pac_url = f"http://{_format_host_for_url(valid_host)}:{valid_port}/proxy.pac"
+    mode_label = (
+        "Весь трафик"
+        if safe_mode == "all"
+        else f"Только YouTube и списки Zapret (доменов: {max(0, int(domain_count))})"
+    )
+
+    esc_host = html.escape(valid_host, quote=True)
+    esc_port = html.escape(str(valid_port), quote=True)
+    esc_pac = html.escape(pac_url, quote=True)
+    esc_mode = html.escape(mode_label, quote=True)
+
+    tg_section = ""
+    if isinstance(tg_cfg, dict):
+        tg_host = str(tg_cfg.get("host") or "").strip()
+        tg_secret = str(tg_cfg.get("secret") or "").strip()
+        if tg_host in ("0.0.0.0", "::", "::0") and _TG_HEX_SECRET_RE.fullmatch(tg_secret):
+            try:
+                tg_port = tg_lan._validate_port_value(tg_cfg.get("port"))
+            except ValueError:
+                tg_port = None
+            if tg_port is not None:
+                tg_uri = f"tg://proxy?server={valid_host}&port={tg_port}&secret=dd{tg_secret}"
+                tme_uri = f"https://t.me/proxy?server={valid_host}&port={tg_port}&secret=dd{tg_secret}"
+                esc_tg_uri = html.escape(tg_uri, quote=True)
+                esc_tme_uri = html.escape(tme_uri, quote=True)
+                esc_tg_port = html.escape(str(tg_port), quote=True)
+                esc_tg_secret = html.escape(f"dd{tg_secret}", quote=True)
+                tg_section = f"""
+    <section class="card">
+      <h2>Telegram Proxy (MTProto)</h2>
+      <p class="muted">Обход для Telegram уже открыт в локальной сети на порту {esc_tg_port}.</p>
+      <a class="btn primary" href="{esc_tg_uri}">Открыть TG Proxy в Telegram</a>
+      <a class="btn" href="{esc_tme_uri}">Открыть через t.me</a>
+      <div class="row">
+        <div class="label">Порт TG</div>
+        <div class="val">{esc_tg_port}</div>
+        <button type="button" class="btn small" data-copy="{esc_tg_port}" data-label="Коп.">Коп.</button>
+      </div>
+      <div class="row">
+        <div class="label">Secret</div>
+        <div class="val mono">{esc_tg_secret}</div>
+        <button type="button" class="btn small" data-copy="{esc_tg_secret}" data-label="Коп.">Коп.</button>
+      </div>
+    </section>"""
+
+    return f"""<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ZapretManager — Настройка Wi-Fi прокси</title>
+  <style>
+    :root {{
+      color-scheme: dark;
+      --bg: #090b0e;
+      --card: #12161d;
+      --border: #202733;
+      --text: #f3f6fa;
+      --muted: #8b97a8;
+      --accent: #10b981;
+      --accent-border: #34d399;
+      --btn-bg: #181e28;
+      --btn-border: #283242;
+      --input-bg: #0d1016;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      padding: 16px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.45;
+    }}
+    .wrap {{ max-width: 520px; margin: 0 auto; }}
+    h1 {{ font-size: 20px; margin: 4px 0 6px; }}
+    h2 {{ font-size: 16px; margin: 0 0 8px; }}
+    p {{ margin: 0 0 10px; }}
+    .muted {{ color: var(--muted); font-size: 13px; }}
+    .badge {{
+      display: inline-block;
+      margin-bottom: 14px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: #0e2720;
+      border: 1px solid #1e5c47;
+      color: #6ee7b7;
+    }}
+    .card {{
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px;
+      margin-bottom: 14px;
+    }}
+    .code {{
+      background: var(--input-bg);
+      border: 1px solid #252e3c;
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 13px;
+      word-break: break-all;
+      margin-bottom: 10px;
+      user-select: all;
+    }}
+    .btn {{
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      min-height: 46px;
+      padding: 10px 14px;
+      margin-bottom: 8px;
+      border-radius: 11px;
+      border: 1px solid var(--btn-border);
+      background: var(--btn-bg);
+      color: var(--text);
+      text-decoration: none;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+    }}
+    .btn:last-child {{ margin-bottom: 0; }}
+    .btn.primary {{
+      background: var(--accent);
+      border-color: var(--accent-border);
+      color: #04130d;
+      font-weight: 700;
+    }}
+    .btn.small {{
+      width: auto;
+      min-width: 72px;
+      padding: 8px 12px;
+      margin: 0;
+      font-size: 13px;
+    }}
+    .row {{
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 8px;
+    }}
+    .label {{ width: 64px; font-size: 13px; color: var(--muted); flex-shrink: 0; }}
+    .val {{
+      flex: 1;
+      min-width: 0;
+      background: var(--input-bg);
+      border: 1px solid #252e3c;
+      border-radius: 9px;
+      padding: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 13px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      user-select: all;
+    }}
+    .mono {{ font-size: 12px; }}
+    .steps {{ margin: 0; padding-left: 18px; font-size: 14px; color: #d5dde8; }}
+    .steps li {{ margin-bottom: 8px; }}
+    .steps strong {{ color: #ffffff; }}
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <h1>YouTube / Zapret по Wi-Fi</h1>
+    <div class="badge">{esc_mode}</div>
+
+    <section class="card">
+      <h2>Автонастройка (PAC) — рекомендуется</h2>
+      <div class="code">{esc_pac}</div>
+      <button type="button" class="btn primary" data-copy="{esc_pac}" data-label="Скопировать PAC URL">Скопировать PAC URL</button>
+    </section>
+
+    <section class="card">
+      <h2>Ручная настройка (HTTP-прокси)</h2>
+      <button type="button" class="btn" data-copy="{esc_host}" data-label="Скопировать Сервер (IP)">Скопировать Сервер (IP)</button>
+      <button type="button" class="btn" data-copy="{esc_port}" data-label="Скопировать Порт">Скопировать Порт</button>
+      <div class="row">
+        <div class="label">Сервер</div>
+        <div class="val">{esc_host}</div>
+      </div>
+      <div class="row">
+        <div class="label">Порт</div>
+        <div class="val">{esc_port}</div>
+      </div>
+    </section>
+{tg_section}
+    <section class="card">
+      <h2>Куда вставить (один раз)</h2>
+      <ul class="steps">
+        <li><strong>Android (OnePlus / ColorOS):</strong> Настройки → Wi-Fi → (i) рядом с сетью → Прокси → <em>Автоматически</em> → вставьте PAC URL (или <em>Вручную</em> → Сервер и Порт).</li>
+        <li><strong>iPhone / iPad (iOS):</strong> Настройки → Wi-Fi → (i) → Настройка прокси → <em>Авто</em> → вставьте PAC URL → Сохранить.</li>
+        <li><strong>Smart TV / приставки:</strong> Настройки сети → Wi-Fi → Расширенные → Прокси → <em>Вручную</em> → укажите Сервер ({esc_host}) и Порт ({esc_port}).</li>
+      </ul>
+    </section>
+  </main>
+  <script>
+    function fallbackCopy(text) {{
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      ta.style.top = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      var ok = false;
+      try {{
+        ok = document.execCommand('copy');
+      }} catch (e) {{
+        ok = false;
+      }}
+      document.body.removeChild(ta);
+      return ok;
+    }}
+
+    function copyText(text, btn) {{
+      var orig = btn.getAttribute('data-label') || btn.textContent;
+      function done(ok) {{
+        btn.textContent = ok ? '✓ Скопировано' : 'Не удалось';
+        setTimeout(function() {{ btn.textContent = orig; }}, 1800);
+      }}
+      if (navigator.clipboard && window.isSecureContext) {{
+        navigator.clipboard.writeText(text).then(function() {{
+          done(true);
+        }}).catch(function() {{
+          done(fallbackCopy(text));
+        }});
+      }} else {{
+        done(fallbackCopy(text));
+      }}
+    }}
+
+    var buttons = document.querySelectorAll('[data-copy]');
+    for (var i = 0; i < buttons.length; i++) {{
+      buttons[i].addEventListener('click', function() {{
+        copyText(this.getAttribute('data-copy') || '', this);
+      }});
+    }}
+  </script>
+</body>
+</html>
+"""
 
 
 def ensure_lan_proxy_firewall_rule(port: int) -> tuple[bool, str]:
@@ -857,10 +1123,41 @@ class LanHttpProxyServer:
             if peer_ip_str and peer_ip_str != "127.0.0.1":
                 self._record_client(peer_ip_str)
 
-            # PAC endpoint
+            # Mobile helper page & PAC endpoint
             if method in ("GET", "HEAD") and not target.lower().startswith("http://"):
                 clean_path = target.split("?", 1)[0].lower()
-                if clean_path in ("/", "/proxy.pac", "/wpad.dat"):
+                if clean_path in ("/", "/index.html", "/setup"):
+                    pac_host = self._pick_pac_host(headers)
+                    with self._lock:
+                        cur_mode = self.mode
+                        cur_port = self._actual_port or self.port
+                        dom_count = len(self._proxy_domains)
+                    tg_cfg: Optional[dict[str, Any]] = None
+                    try:
+                        from . import tg_proxy as tg
+
+                        loaded = tg.load_tg_config()
+                        if isinstance(loaded, dict):
+                            tg_cfg = loaded
+                    except Exception:
+                        tg_cfg = None
+                    page_html = build_helper_html(
+                        pac_host,
+                        cur_port,
+                        mode=cur_mode,
+                        domain_count=dom_count,
+                        tg_cfg=tg_cfg,
+                    )
+                    await self._send_simple_response(
+                        writer,
+                        "200 OK",
+                        page_html.encode("utf-8"),
+                        content_type="text/html; charset=utf-8",
+                        extra_headers=["Cache-Control: no-cache"],
+                        head_only=(method == "HEAD"),
+                    )
+                    return
+                if clean_path in ("/proxy.pac", "/wpad.dat"):
                     pac_host = self._pick_pac_host(headers)
                     with self._lock:
                         p_doms = list(self._proxy_domains)
@@ -928,6 +1225,7 @@ class LanProxyDialog(QDialog):
         self._check_status = check_status
         self._is_admin = bool(bk.is_admin() if is_admin is None else is_admin)
         self._current_pac_url = ""
+        self._current_helper_url = ""
 
         self.setWindowTitle("YouTube / Zapret по Wi-Fi (HTTP + PAC)")
         self.setMinimumWidth(640)
@@ -1073,6 +1371,17 @@ class LanProxyDialog(QDialog):
         qr_wrap.addStretch()
         left_col.addLayout(qr_wrap)
 
+        self.lbl_qr_hint = QLabel("Камера телефона откроет страницу с кнопками копирования")
+        self.lbl_qr_hint.setObjectName("MutedText")
+        self.lbl_qr_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_qr_hint.setWordWrap(True)
+        self.lbl_qr_hint.setFixedWidth(224)
+        hint_wrap = QHBoxLayout()
+        hint_wrap.addStretch()
+        hint_wrap.addWidget(self.lbl_qr_hint)
+        hint_wrap.addStretch()
+        left_col.addLayout(hint_wrap)
+
         self.pac_url_edit = QLineEdit()
         self.pac_url_edit.setObjectName("UriEdit")
         self.pac_url_edit.setReadOnly(True)
@@ -1174,6 +1483,21 @@ class LanProxyDialog(QDialog):
         self._update_outputs()
         self._refresh_all()
 
+        self._stats_timer = QTimer(self)
+        self._stats_timer.setInterval(1500)
+        self._stats_timer.timeout.connect(self._refresh_stats_only)
+        self._stats_timer.start()
+
+    def done(self, r: int) -> None:
+        if hasattr(self, "_stats_timer"):
+            self._stats_timer.stop()
+        super().done(r)
+
+    def closeEvent(self, event: Any) -> None:
+        if hasattr(self, "_stats_timer"):
+            self._stats_timer.stop()
+        super().closeEvent(event)
+
     def _selected_ip(self) -> str:
         text = self.ip_combo.currentText().strip()
         if "·" in text:
@@ -1213,15 +1537,18 @@ class LanProxyDialog(QDialog):
     def _update_outputs(self) -> None:
         ip = self._selected_ip()
         port = self._parsed_port()
-        url = f"http://{_format_host_for_url(ip)}:{port}/proxy.pac"
-        self._current_pac_url = url
-        self.pac_url_edit.setText(url)
+        host_fmt = _format_host_for_url(ip)
+        helper_url = f"http://{host_fmt}:{port}/"
+        pac_url = f"http://{host_fmt}:{port}/proxy.pac"
+        self._current_helper_url = helper_url
+        self._current_pac_url = pac_url
+        self.pac_url_edit.setText(pac_url)
         self.pac_url_edit.setCursorPosition(0)
-        self.qr_label.setPixmap(render_qr_pixmap(url, size=208, border=4, ecc="M"))
+        self.qr_label.setPixmap(render_qr_pixmap(helper_url, size=208, border=4, ecc="M"))
         self.edit_manual_host.setText(ip)
         self.edit_manual_host.setCursorPosition(0)
         self.edit_manual_port.setText(str(port))
-        self.edit_manual_pac.setText(url)
+        self.edit_manual_pac.setText(pac_url)
         self.edit_manual_pac.setCursorPosition(0)
         self.btn_copy_pac.setText("Скопировать PAC URL")
         for btn in (self.btn_copy_host, self.btn_copy_port, self.btn_copy_pac_small):
@@ -1280,11 +1607,22 @@ class LanProxyDialog(QDialog):
             self.lbl_chk_zapret.setStyleSheet(warn_style)
 
         clients = ", ".join(stats.recent_clients[:4]) if stats.recent_clients else "—"
-        self.lbl_stats.setText(
+        self.lbl_stats.setText(self._format_stats_line(stats, clients=clients))
+
+    def _format_stats_line(self, stats: LanProxyStats, clients: Optional[str] = None) -> str:
+        if clients is None:
+            clients = ", ".join(stats.recent_clients[:4]) if stats.recent_clients else "—"
+        return (
             f"Активно: {stats.active_connections}  •  Всего: {stats.total_connections}  •  "
             f"PAC-запросов: {stats.pac_requests}  •  ↑{format_bytes(stats.bytes_up)} ↓{format_bytes(stats.bytes_down)}  •  "
             f"Клиенты: {clients}"
         )
+
+    def _refresh_stats_only(self) -> None:
+        if self._check_status is not None:
+            return
+        stats = self._server.get_stats()
+        self.lbl_stats.setText(self._format_stats_line(stats))
 
     def _handle_start(self) -> None:
         raw = self.edit_port.text().strip()

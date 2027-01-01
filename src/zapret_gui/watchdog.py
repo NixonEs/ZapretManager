@@ -22,13 +22,10 @@ def detect_active_network() -> Optional[str]:
         proc = subprocess.run(
             [netsh_exe, "wlan", "show", "interfaces"],
             capture_output=True,
-            text=True,
-            encoding="oem",
-            errors="replace",
             timeout=3,
             creationflags=bk.CREATE_NO_WINDOW,
         )
-        out = str(proc.stdout or "")
+        out = tg_lan._decode_console_output(proc.stdout)
         if proc.returncode == 0 and _WLAN_CONNECTED_RE.search(out):
             m_ssid = _WLAN_SSID_RE.search(out)
             if m_ssid:

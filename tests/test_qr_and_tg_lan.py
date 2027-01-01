@@ -277,6 +277,13 @@ class TestTgLanHelpers(unittest.TestCase):
             "tg://proxy?server=192.168.1.77&port=1443&secret=dd0123456789abcdef0123456789abcdef",
         )
 
+        url_https, ip_https = tg_lan.build_lan_tg_proxy_url(cfg, lan_ip="192.168.1.77", scheme="https")
+        self.assertEqual(ip_https, "192.168.1.77")
+        self.assertEqual(
+            url_https,
+            "https://t.me/proxy?server=192.168.1.77&port=1443&secret=dd0123456789abcdef0123456789abcdef",
+        )
+
         with patch.object(tg_lan, "get_local_lan_ips", return_value=[]):
             url_fb, ip_fb = tg_lan.build_lan_tg_proxy_url(cfg)
         self.assertEqual(ip_fb, "127.0.0.1")
@@ -480,15 +487,23 @@ class TestTgLanHelpers(unittest.TestCase):
             "Action:                               Allow\n"
             "LocalPort:                            1443\n"
         )
+        ru_real = (
+            "Имя правила:                          ZapretManager TG Proxy LAN\n"
+            "Включен:                              Да\n"
+            "Действие:                             Разрешить\n"
+            "Локальный порт:                       1443\n"
+        )
         cases = [
             (0, en_ok, "", True),
             (0, ru_ok, "", True),
+            (0, ru_real.encode("utf-8"), b"", True),
+            (0, ru_real.encode("cp866"), b"", True),
             (0, wrong_port, "", False),
             (0, disabled_rule, "", False),
             (1, "No rules match the specified criteria.", "", False),
         ]
         for rc, out, err, expected in cases:
-            with self.subTest(expected=expected, out_head=out[:25]):
+            with self.subTest(expected=expected, out_type=type(out).__name__, out_head=out[:25]):
                 proc = subprocess.CompletedProcess(args=[], returncode=rc, stdout=out, stderr=err)
                 with patch.object(tg_lan.subprocess, "run", return_value=proc):
                     ok, _ = tg_lan.is_tg_firewall_rule_present(1443)
@@ -621,7 +636,12 @@ class TestTgLanHelpers(unittest.TestCase):
             )
             self.assertEqual(dlg.ip_combo.itemText(0), "192.168.31.248  ·  Ethernet")
             self.assertEqual(dlg.ip_combo.itemText(1), "192.168.31.204  ·  Wi-Fi (Беспроводная сеть 2)")
+            self.assertTrue(dlg.uri_edit.text().startswith("https://t.me/proxy?"))
             self.assertIn("server=192.168.31.248", dlg.uri_edit.text())
+            dlg.qr_scheme_combo.setCurrentIndex(1)
+            self.assertTrue(dlg.uri_edit.text().startswith("tg://proxy?"))
+            dlg.qr_scheme_combo.setCurrentIndex(0)
+            self.assertTrue(dlg.uri_edit.text().startswith("https://t.me/proxy?"))
             self.assertEqual(dlg.edit_manual_host.text(), "192.168.31.248")
             self.assertEqual(dlg.edit_manual_port.text(), "1443")
             self.assertEqual(dlg.edit_manual_secret.text(), "dd0123456789abcdef0123456789abcdef")
