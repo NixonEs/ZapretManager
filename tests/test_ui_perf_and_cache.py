@@ -20,6 +20,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 
+import zapret_gui
 from zapret_gui import config as cfg_mod
 from zapret_gui import interface_text as it_mod
 from zapret_gui import ui_main as ui_mod
@@ -285,6 +286,7 @@ class TestUiPerfCacheAndLeakTest(unittest.TestCase):
 
                 with (
                     mock.patch.dict(sys.modules, {"zapret_gui.leak_test": fake_mod}),
+                    mock.patch.object(zapret_gui, "leak_test", fake_mod, create=True),
                     mock.patch.object(win, "_run_async", side_effect=_fake_run_async),
                     mock.patch.object(win, "show_toast") as mock_toast,
                 ):
