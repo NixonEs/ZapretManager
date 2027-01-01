@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import socket
@@ -7,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -297,6 +299,209 @@ class TestLanProxyServerAndFirewall(unittest.TestCase):
         with mock.patch.object(lp.tg_lan.subprocess, "run", return_value=ru_show):
             ok_present, _ = lp.is_lan_proxy_firewall_rule_present(8888)
         self.assertTrue(ok_present)
+
+    def test_dns_rebinding_ip_pinning_connect_and_http_forward(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            strict_port = int(probe.getsockname()[1])
+
+        srv = lp.LanHttpProxyServer(
+            bind_host="127.0.0.1", port=strict_port, mode="zapret_lists", allow_private_targets=False
+        )
+        ok, msg = srv.start()
+        self.assertTrue(ok, msg)
+        try:
+            loop = srv._loop
+            self.assertIsNotNone(loop)
+            assert loop is not None
+
+            # 1. CONNECT: getaddrinfo returns safe IP on 1st call and loopback on 2nd (rebind)
+            getaddr_calls: list[tuple[str, int]] = []
+
+            async def _fake_getaddrinfo(host: str, port: int, *args: object, **kwargs: object) -> list[object]:
+                getaddr_calls.append((host, int(port)))
+                if len(getaddr_calls) == 1:
+                    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))]
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", int(port)))]
+
+            connect_targets: list[tuple[str, int]] = []
+            written_payloads: list[bytes] = []
+
+            class _FakeWriter:
+                def write(self, data: bytes) -> None:
+                    written_payloads.append(data)
+
+                async def drain(self) -> None:
+                    return None
+
+                def can_write_eof(self) -> bool:
+                    return False
+
+                def get_extra_info(self, name: str, default: object = None) -> object:
+                    return default
+
+                def close(self) -> None:
+                    return None
+
+                async def wait_closed(self) -> None:
+                    return None
+
+            async def _fake_open_connection(host: str, port: int) -> tuple[asyncio.StreamReader, _FakeWriter]:
+                connect_targets.append((host, int(port)))
+                reader = asyncio.StreamReader()
+                reader.feed_data(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                reader.feed_eof()
+                return reader, _FakeWriter()
+
+            with (
+                mock.patch.object(loop, "getaddrinfo", side_effect=_fake_getaddrinfo),
+                mock.patch.object(lp.asyncio, "open_connection", side_effect=_fake_open_connection),
+            ):
+                resp_connect = _raw_http_request(
+                    strict_port,
+                    b"CONNECT rebind.example:443 HTTP/1.1\r\nHost: rebind.example:443\r\n\r\n",
+                )
+            self.assertIn(b"200 Connection Established", resp_connect)
+            self.assertEqual(len(getaddr_calls), 1)
+            self.assertEqual(connect_targets, [("93.184.216.34", 443)])
+
+            # 2. HTTP forward: connects to pinned IP while preserving original Host header
+            getaddr_calls.clear()
+            connect_targets.clear()
+            written_payloads.clear()
+
+            with (
+                mock.patch.object(loop, "getaddrinfo", side_effect=_fake_getaddrinfo),
+                mock.patch.object(lp.asyncio, "open_connection", side_effect=_fake_open_connection),
+            ):
+                resp_http = _raw_http_request(
+                    strict_port,
+                    b"GET http://rebind.example/hello HTTP/1.1\r\nHost: rebind.example\r\nConnection: close\r\n\r\n",
+                )
+            self.assertIn(b"200 OK", resp_http)
+            self.assertEqual(len(getaddr_calls), 1)
+            self.assertEqual(connect_targets, [("93.184.216.34", 80)])
+            sent_raw = b"".join(written_payloads)
+            self.assertIn(b"Host: rebind.example\r\n", sent_raw)
+
+            # 3. Mixed DNS result containing any private/loopback IP is rejected
+            async def _mixed_getaddrinfo(host: str, port: int, *args: object, **kwargs: object) -> list[object]:
+                return [
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port))),
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", int(port))),
+                ]
+
+            with mock.patch.object(loop, "getaddrinfo", side_effect=_mixed_getaddrinfo):
+                resp_mixed = _raw_http_request(
+                    strict_port,
+                    b"CONNECT mixed.example:443 HTTP/1.1\r\nHost: mixed.example:443\r\n\r\n",
+                )
+            self.assertIn(b"403 Forbidden", resp_mixed)
+            self.assertIn(b"Forbidden target address", resp_mixed)
+        finally:
+            srv.stop()
+
+    def test_connect_port_restriction(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            strict_port = int(probe.getsockname()[1])
+
+        srv = lp.LanHttpProxyServer(
+            bind_host="127.0.0.1",
+            port=strict_port,
+            mode="zapret_lists",
+            allow_private_targets=False,
+            allow_all_ports=False,
+        )
+        ok, msg = srv.start()
+        self.assertTrue(ok, msg)
+        try:
+            # Disallowed ports (SSH 22, RDP 3389) are rejected with 403 Forbidden
+            for bad_port in (22, 3389):
+                resp = _raw_http_request(
+                    strict_port,
+                    f"CONNECT example.com:{bad_port} HTTP/1.1\r\nHost: example.com:{bad_port}\r\n\r\n".encode("ascii"),
+                )
+                self.assertIn(b"403 Forbidden", resp)
+                self.assertIn(b"Port not allowed", resp)
+
+            # Allowed port (443) passes port check and reaches upstream resolution/connect
+            loop = srv._loop
+            assert loop is not None
+
+            async def _safe_getaddrinfo(host: str, port: int, *args: object, **kwargs: object) -> list[object]:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))]
+
+            class _DummyWriter:
+                def write(self, data: bytes) -> None:
+                    return None
+
+                async def drain(self) -> None:
+                    return None
+
+                def can_write_eof(self) -> bool:
+                    return False
+
+                def get_extra_info(self, name: str, default: object = None) -> object:
+                    return default
+
+                def close(self) -> None:
+                    return None
+
+                async def wait_closed(self) -> None:
+                    return None
+
+            async def _fake_open(host: str, port: int) -> tuple[asyncio.StreamReader, _DummyWriter]:
+                r = asyncio.StreamReader()
+                r.feed_eof()
+                return r, _DummyWriter()
+
+            with (
+                mock.patch.object(loop, "getaddrinfo", side_effect=_safe_getaddrinfo),
+                mock.patch.object(lp.asyncio, "open_connection", side_effect=_fake_open),
+            ):
+                resp_ok = _raw_http_request(
+                    strict_port,
+                    b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+                )
+            self.assertIn(b"200 Connection Established", resp_ok)
+        finally:
+            srv.stop()
+
+    def test_max_connections_semaphore_returns_503(self) -> None:
+        srv = lp.LanHttpProxyServer(
+            bind_host="127.0.0.1",
+            port=0,
+            mode="zapret_lists",
+            allow_private_targets=True,
+            max_connections=1,
+        )
+        ok, msg = srv.start()
+        self.assertTrue(ok, msg)
+        try:
+            port = srv.get_stats().port
+            # Hold the single semaphore slot with an open idle client socket
+            holder = socket.create_connection(("127.0.0.1", port), timeout=3.0)
+            try:
+                holder.sendall(b"GET /proxy.pac ")  # partial headers keeps _handle_client waiting
+                time.sleep(0.1)
+                resp_503 = _raw_http_request(
+                    port,
+                    b"GET /proxy.pac HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                )
+                self.assertIn(b"503 Service Unavailable", resp_503)
+            finally:
+                holder.close()
+
+            # Once released, the next request succeeds with 200 OK
+            time.sleep(0.1)
+            resp_ok = _raw_http_request(
+                port,
+                b"GET /proxy.pac HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            self.assertIn(b"200 OK", resp_ok)
+        finally:
+            srv.stop()
 
 
 class TestLanProxyDialogAndMainWindow(unittest.TestCase):

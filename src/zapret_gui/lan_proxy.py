@@ -70,6 +70,7 @@ _RELAY_CHUNK = 64 * 1024
 _HEADER_TIMEOUT = 15.0
 _CONNECT_TIMEOUT = 10.0
 _IDLE_TIMEOUT = 120.0
+DEFAULT_ALLOWED_CONNECT_PORTS: frozenset[int] = frozenset({80, 443, 8080, 8443})
 
 
 def _normalize_domain(raw: str) -> Optional[str]:
@@ -608,17 +609,28 @@ class LanHttpProxyServer:
         mode: str = "zapret_lists",
         zdir: str = "",
         allow_private_targets: bool = False,
+        max_connections: int = 256,
+        allowed_connect_ports: Optional[frozenset[int]] = None,
+        allow_all_ports: bool = False,
     ) -> None:
         self.bind_host = str(bind_host or "0.0.0.0").strip() or "0.0.0.0"
         self.port = int(port)
         self.mode = "all" if mode == "all" else "zapret_lists"
         self.zdir = str(zdir or "")
         self.allow_private_targets = bool(allow_private_targets)
+        self.max_connections = max(1, int(max_connections))
+        self.allowed_connect_ports: frozenset[int] = (
+            frozenset(int(p) for p in allowed_connect_ports)
+            if allowed_connect_ports is not None
+            else DEFAULT_ALLOWED_CONNECT_PORTS
+        )
+        self.allow_all_ports = bool(allow_all_ports)
 
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._server: Optional[asyncio.AbstractServer] = None
+        self._conn_sem: Optional[asyncio.Semaphore] = None
         self._tasks: set[asyncio.Task[Any]] = set()
         self._running = False
         self._actual_port = self.port
@@ -700,6 +712,7 @@ class LanHttpProxyServer:
             asyncio.set_event_loop(loop)
             with self._lock:
                 self._loop = loop
+                self._conn_sem = asyncio.Semaphore(self.max_connections)
             try:
                 server = loop.run_until_complete(
                     asyncio.start_server(
@@ -757,6 +770,7 @@ class LanHttpProxyServer:
                     pass
                 with self._lock:
                     self._loop = None
+                    self._conn_sem = None
 
         thread = threading.Thread(target=_runner, name="LanHttpProxy", daemon=True)
         with self._lock:
@@ -803,6 +817,7 @@ class LanHttpProxyServer:
             self._thread = None
             self._server = None
             self._loop = None
+            self._conn_sem = None
             self._running = False
             self._active_connections = 0
             self._tasks.clear()
@@ -890,6 +905,38 @@ class LanHttpProxyServer:
         ips = tg_lan.get_local_lan_ips()
         return ips[0] if ips else "127.0.0.1"
 
+    @staticmethod
+    def _set_tcp_nodelay(writer: asyncio.StreamWriter) -> None:
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+        if (
+            ip_obj.is_loopback
+            or ip_obj.is_private
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_unspecified
+            or ip_obj.is_reserved
+        ):
+            return True
+        mapped = getattr(ip_obj, "ipv4_mapped", None)
+        if mapped is not None and (
+            mapped.is_loopback
+            or mapped.is_private
+            or mapped.is_link_local
+            or mapped.is_multicast
+            or mapped.is_unspecified
+            or mapped.is_reserved
+        ):
+            return True
+        return False
+
     async def _resolve_and_validate_target(self, host: str, port: int) -> tuple[bool, str]:
         clean_host = str(host or "").strip().strip("[]")
         if not clean_host or "\x00" in clean_host:
@@ -908,25 +955,23 @@ class LanHttpProxyServer:
         if not infos:
             return False, "No addresses"
 
-        if not self.allow_private_targets:
-            for info in infos:
-                sockaddr = info[4]
-                if not sockaddr:
-                    continue
-                try:
-                    ip_obj = ipaddress.ip_address(sockaddr[0])
-                except ValueError:
-                    return False, "Invalid resolved IP"
-                if (
-                    ip_obj.is_loopback
-                    or ip_obj.is_private
-                    or ip_obj.is_link_local
-                    or ip_obj.is_multicast
-                    or ip_obj.is_unspecified
-                    or ip_obj.is_reserved
-                ):
-                    return False, "Forbidden target address"
-        return True, clean_host
+        pinned_ip: Optional[str] = None
+        for info in infos:
+            sockaddr = info[4]
+            if not sockaddr:
+                continue
+            raw_ip = str(sockaddr[0])
+            try:
+                ip_obj = ipaddress.ip_address(raw_ip)
+            except ValueError:
+                return False, "Invalid resolved IP"
+            if not self.allow_private_targets and self._is_forbidden_ip(ip_obj):
+                return False, "Forbidden target address"
+            if pinned_ip is None:
+                pinned_ip = raw_ip
+        if not pinned_ip:
+            return False, "No addresses"
+        return True, pinned_ip
 
     async def _pipe(
         self,
@@ -973,23 +1018,29 @@ class LanHttpProxyServer:
         except ValueError:
             await self._send_simple_response(client_writer, "400 Bad Request", b"Invalid port\n")
             return
+        if not (1 <= port <= 65535):
+            await self._send_simple_response(client_writer, "400 Bad Request", b"Invalid port\n")
+            return
+        if (
+            not self.allow_all_ports
+            and not self.allow_private_targets
+            and port not in self.allowed_connect_ports
+        ):
+            await self._send_simple_response(client_writer, "403 Forbidden", b"Port not allowed\n")
+            return
 
         ok, detail = await self._resolve_and_validate_target(host_part, port)
         if not ok:
             code = "403 Forbidden" if "Forbidden" in detail else "502 Bad Gateway"
             await self._send_simple_response(client_writer, code, (detail + "\n").encode("utf-8"))
             return
+        pinned_ip = detail
 
         try:
             up_reader, up_writer = await asyncio.wait_for(
-                asyncio.open_connection(detail, port), timeout=_CONNECT_TIMEOUT
+                asyncio.open_connection(pinned_ip, port), timeout=_CONNECT_TIMEOUT
             )
-            sock = up_writer.get_extra_info("socket")
-            if sock is not None:
-                try:
-                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                except OSError:
-                    pass
+            self._set_tcp_nodelay(up_writer)
         except Exception:
             await self._send_simple_response(client_writer, "502 Bad Gateway", b"Upstream connect failed\n")
             return
@@ -1031,6 +1082,7 @@ class LanHttpProxyServer:
             code = "403 Forbidden" if "Forbidden" in detail else "502 Bad Gateway"
             await self._send_simple_response(client_writer, code, (detail + "\n").encode("utf-8"))
             return
+        pinned_ip = detail
 
         content_length = 0
         out_headers: list[str] = []
@@ -1060,8 +1112,9 @@ class LanHttpProxyServer:
 
         try:
             up_reader, up_writer = await asyncio.wait_for(
-                asyncio.open_connection(detail, port), timeout=_CONNECT_TIMEOUT
+                asyncio.open_connection(pinned_ip, port), timeout=_CONNECT_TIMEOUT
             )
+            self._set_tcp_nodelay(up_writer)
         except Exception:
             await self._send_simple_response(client_writer, "502 Bad Gateway", b"Upstream connect failed\n")
             return
@@ -1100,17 +1153,30 @@ class LanHttpProxyServer:
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        peer = writer.get_extra_info("peername")
-        peer_ip_str = str(peer[0]) if isinstance(peer, tuple) and peer else ""
+        self._set_tcp_nodelay(writer)
+        sem = self._conn_sem
+        acquired = False
         try:
-            if peer_ip_str:
-                ip_obj = ipaddress.ip_address(peer_ip_str)
-                if not (ip_obj.is_private or ip_obj.is_loopback):
-                    return
-        except ValueError:
-            return
+            peer = writer.get_extra_info("peername")
+            peer_ip_str = str(peer[0]) if isinstance(peer, tuple) and peer else ""
+            try:
+                if peer_ip_str:
+                    ip_obj = ipaddress.ip_address(peer_ip_str)
+                    if not (ip_obj.is_private or ip_obj.is_loopback):
+                        return
+            except ValueError:
+                return
 
-        try:
+            if sem is not None:
+                try:
+                    await asyncio.wait_for(sem.acquire(), timeout=0.05)
+                    acquired = True
+                except asyncio.TimeoutError:
+                    await self._send_simple_response(
+                        writer, "503 Service Unavailable", b"Too many connections\n"
+                    )
+                    return
+
             parsed = await self._read_headers(reader)
             if parsed is None:
                 return
@@ -1191,6 +1257,8 @@ class LanHttpProxyServer:
         except Exception:
             pass
         finally:
+            if acquired and sem is not None:
+                sem.release()
             writer.close()
             try:
                 await writer.wait_closed()
