@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
 import tempfile
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional
+
+UPDATE_CHECK_TTL_SEC = 24 * 3600
 
 try:
     import winreg
@@ -219,6 +223,26 @@ class AppConfig:
     lan_proxy_enabled: bool = False
     lan_proxy_port: int = 8888
     lan_proxy_mode: str = "zapret_lists"
+    last_app_update_check: float = 0.0
+    last_zapret_update_check: float = 0.0
+    last_tg_update_check: float = 0.0
+
+
+def should_run_update_check(
+    last_ts: float,
+    now: Optional[float] = None,
+    ttl: float = UPDATE_CHECK_TTL_SEC,
+) -> bool:
+    try:
+        ts = float(last_ts)
+    except (TypeError, ValueError):
+        return True
+    if not math.isfinite(ts) or ts <= 0.0:
+        return True
+    current = time.time() if now is None else float(now)
+    if not math.isfinite(current):
+        return True
+    return (current - ts) >= float(ttl)
 
 
 def _sanitize_network_strategies(raw: Any) -> dict[str, str]:
@@ -261,6 +285,18 @@ def _optional_int(val: Any) -> Optional[int]:
         return int(val)
     except (TypeError, ValueError):
         return None
+
+
+def _safe_nonneg_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num) or num < 0.0:
+        return default
+    return num
 
 
 def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
@@ -320,6 +356,9 @@ def load_config(path: Path = CONFIG_PATH) -> AppConfig:
                 if raw.get("lan_proxy_mode") in ("zapret_lists", "all")
                 else "zapret_lists"
             ),
+            last_app_update_check=_safe_nonneg_float(raw.get("last_app_update_check")),
+            last_zapret_update_check=_safe_nonneg_float(raw.get("last_zapret_update_check")),
+            last_tg_update_check=_safe_nonneg_float(raw.get("last_tg_update_check")),
         )
         changed = False
         if not cfg.zapret_dir or not _is_valid_zapret_dir(Path(cfg.zapret_dir)):

@@ -3,12 +3,22 @@ from __future__ import annotations
 import datetime
 import os
 import threading
+import time
 import webbrowser
 from pathlib import Path
 from typing import Any, Callable
 
 from PySide6.QtCore import QPoint, QSize, Qt, QTimer
-from PySide6.QtGui import QAction, QCloseEvent, QColor, QKeySequence, QResizeEvent, QShortcut
+from PySide6.QtGui import (
+    QAction,
+    QCloseEvent,
+    QColor,
+    QHideEvent,
+    QKeySequence,
+    QResizeEvent,
+    QShortcut,
+    QShowEvent,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -54,6 +64,7 @@ from .config import (
     is_path_risky_for_service,
     load_config,
     save_config,
+    should_run_update_check,
 )
 from .help_content import HELP_SECTIONS, TOOLTIPS
 from .interface_text import translate_widgets
@@ -165,8 +176,9 @@ class MainWindow(QMainWindow):
         self._pulse_timer.setInterval(60000)
         self._pulse_timer.timeout.connect(self._on_auto_pulse_tick)
         if self.cfg.live_metrics_enabled:
-            self._pulse_timer.start()
-            QTimer.singleShot(1800, self, self._on_run_pulse_probe)
+            if not self.cfg.start_minimized:
+                self._pulse_timer.start()
+            QTimer.singleShot(1800, self, self._on_auto_pulse_tick)
 
         if self.cfg.auto_check_updates:
             QTimer.singleShot(1400, self, self._auto_check_app_updates_silent)
@@ -1410,8 +1422,12 @@ class MainWindow(QMainWindow):
         self.btn_network_log.clicked.connect(self._collect_network_log)
         btn_open_net_log = QPushButton("Открыть сетевой журнал")
         btn_open_net_log.clicked.connect(self._open_network_log)
+        self.btn_vpn_leak_test = QPushButton("Тест утечек VPN (IP / DNS / IPv6)")
+        self.btn_vpn_leak_test.setObjectName("AccentBtn")
+        self.btn_vpn_leak_test.clicked.connect(self._on_run_vpn_leak_test)
         net_row.addWidget(self.btn_network_log)
         net_row.addWidget(btn_open_net_log)
+        net_row.addWidget(self.btn_vpn_leak_test)
         net_row.addStretch()
         diag_card.root.addLayout(net_row)
 
@@ -1961,7 +1977,7 @@ class MainWindow(QMainWindow):
     def _on_toggle_watchdog(self, checked: bool) -> None:
         self.cfg.watchdog_enabled = bool(checked)
         save_config(self.cfg)
-        if checked and self.cfg.live_metrics_enabled and not self._pulse_timer.isActive():
+        if checked and self.cfg.live_metrics_enabled and self.isVisible() and not self._pulse_timer.isActive():
             self._pulse_timer.start()
         self.log(f"Тихий Watchdog {'включён' if checked else 'выключен'}.")
 
@@ -2164,6 +2180,20 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         QApplication.quit()
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        if hasattr(self, "_pulse_timer") and self._pulse_timer.isActive():
+            self._pulse_timer.stop()
+        super().hideEvent(event)
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        if (
+            hasattr(self, "_pulse_timer")
+            and self.cfg.live_metrics_enabled
+            and not self._pulse_timer.isActive()
+        ):
+            self._pulse_timer.start()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._save_ui_state()
@@ -2693,15 +2723,16 @@ class MainWindow(QMainWindow):
             self.sw_diag_pulse.setChecked(checked)
             self.sw_diag_pulse.blockSignals(False)
         if checked:
-            self._pulse_timer.start()
-            self._on_run_pulse_probe(manual=False)
+            if self.isVisible():
+                self._pulse_timer.start()
+                self._on_run_pulse_probe(manual=False)
         else:
             self._pulse_timer.stop()
 
     def _on_auto_pulse_tick(self) -> None:
         if (
             self.cfg.live_metrics_enabled
-            and (self.isVisible() or self.cfg.watchdog_enabled)
+            and self.isVisible()
             and not self._pulse_busy
         ):
             self._on_run_pulse_probe(manual=False)
@@ -3814,6 +3845,70 @@ class MainWindow(QMainWindow):
             busy_text="Проверка...",
         )
 
+    def _on_run_vpn_leak_test(self) -> None:
+        self.log("Запуск теста утечек VPN (IP / DNS / IPv6)...")
+
+        def _task() -> Any:
+            from . import leak_test
+
+            return leak_test.run_vpn_leak_test()
+
+        def _done(res: Any) -> None:
+            summary = str(getattr(res, "summary", "") or "").strip()
+            details_raw = getattr(res, "details", None) or []
+            details = [str(line) for line in details_raw if str(line).strip()]
+            error = str(getattr(res, "error", "") or "").strip()
+            ok = bool(getattr(res, "ok", False))
+            ipv6_leaked = bool(getattr(res, "ipv6_leaked", False))
+            dns_leaked = getattr(res, "dns_leaked", None)
+
+            if error and not summary:
+                summary = f"Ошибка теста утечек VPN: {error}"
+
+            rows: list[tuple[str, str, str]] = []
+            if summary:
+                if not ok or error:
+                    status_key = "error"
+                elif ipv6_leaked or dns_leaked is True:
+                    status_key = "warn"
+                else:
+                    status_key = "ok"
+                rows.append(("Тест утечек VPN", status_key, summary))
+            for idx, line in enumerate(details, start=1):
+                line_low = line.lower()
+                line_status = "warn" if ("утечк" in line_low or "leak" in line_low) else "ok"
+                rows.append((f"VPN Leak #{idx}", line_status, line))
+
+            if rows:
+                start_row = self.diag_table.rowCount()
+                self.diag_table.setRowCount(start_row + len(rows))
+                for offset, (title, status_key, detail) in enumerate(rows):
+                    r = start_row + offset
+                    self.diag_table.setItem(r, 0, QTableWidgetItem(title))
+                    st_lbl = {"ok": "OK", "warn": "Внимание", "error": "Проблема"}.get(status_key, status_key)
+                    st_item = QTableWidgetItem(st_lbl)
+                    color = {"ok": "#4ADE80", "warn": "#FBBF24", "error": "#F87171"}.get(status_key, "#E6EAF2")
+                    st_item.setForeground(QColor(color))
+                    self.diag_table.setItem(r, 1, st_item)
+                    self.diag_table.setItem(r, 2, QTableWidgetItem(detail))
+                self.diag_box.set_empty(False)
+
+            if summary:
+                self.log(f"[VPN Leak Test] {summary}")
+            for line in details:
+                self.log(f"[VPN Leak Test] {line}")
+
+            toast_kind = "error" if (not ok or error) else ("warn" if (ipv6_leaked or dns_leaked is True) else "ok")
+            toast_msg = summary or (details[0] if details else "Тест утечек VPN завершён.")
+            self.show_toast(toast_msg, toast_kind, 5000)
+
+        self._run_async(
+            _task,
+            _done,
+            busy_btn=self.btn_vpn_leak_test,
+            busy_text="Проверка утечек...",
+        )
+
     def _on_fix_timestamps(self) -> None:
         if not self._ensure_admin_ui():
             return
@@ -4017,6 +4112,10 @@ class MainWindow(QMainWindow):
         self._refresh_nav_icons()
 
     def _auto_check_app_updates_silent(self) -> None:
+        if not should_run_update_check(self.cfg.last_app_update_check):
+            return
+        self.cfg.last_app_update_check = time.time()
+        save_config(self.cfg)
         self._run_async(
             bk.get_latest_app_release,
             lambda rel: self._apply_app_release_info(rel, silent=True),
@@ -4122,6 +4221,10 @@ class MainWindow(QMainWindow):
     def _auto_check_updates_silent(self) -> None:
         if not bk.validate_zapret_dir(self.cfg.zapret_dir):
             return
+        if not should_run_update_check(self.cfg.last_zapret_update_check):
+            return
+        self.cfg.last_zapret_update_check = time.time()
+        save_config(self.cfg)
         self._run_async(
             bk.get_latest_release_info,
             lambda rel: self._apply_release_info(rel, silent=True),
@@ -4439,6 +4542,10 @@ class MainWindow(QMainWindow):
     def _auto_check_tg_updates_silent(self) -> None:
         if not self.cfg.tg_proxy_exe or not Path(self.cfg.tg_proxy_exe).is_file():
             return
+        if not should_run_update_check(self.cfg.last_tg_update_check):
+            return
+        self.cfg.last_tg_update_check = time.time()
+        save_config(self.cfg)
         self._run_async(
             tg.get_latest_tg_release,
             lambda rel: self._apply_tg_release_info(rel, silent=True),
