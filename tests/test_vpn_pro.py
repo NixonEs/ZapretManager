@@ -505,6 +505,62 @@ class TestKillSwitch(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("администратор", msg.lower())
 
+    def test_blocked_cidrs_netsh_safe(self) -> None:
+        import ipaddress
+
+        calls: list[list[str]] = []
+
+        def _fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="Ok.\n", stderr="")
+
+        with mock.patch.object(ks.subprocess, "run", side_effect=_fake_run):
+            ok, msg = ks.enable_killswitch(["203.0.113.5"], "ZapretManager")
+            self.assertTrue(ok, msg)
+
+        add_cmds = [c for c in calls if "add" in c]
+        loopback_cmd = next(c for c in add_cmds if "name=ZapretManager_KillSwitch_AllowLoopback" in c)
+        loopback_rem = next(a for a in loopback_cmd if a.startswith("remoteip=")).split("=", 1)[1]
+        self.assertEqual(loopback_rem, "127.0.0.0/8")
+
+        for rname in (
+            "name=ZapretManager_KillSwitch_BlockOutboundPublic_LAN",
+            "name=ZapretManager_KillSwitch_BlockOutboundPublic_Wireless",
+        ):
+            cmd = next(c for c in add_cmds if rname in c)
+            rem = next(a for a in cmd if a.startswith("remoteip=")).split("=", 1)[1]
+            cidrs = rem.split(",")
+            self.assertNotIn("0.0.0.0/8", cidrs)
+            self.assertLess(len(cidrs), 120)
+            self.assertLess(len(rem), 1500)
+            for c_str in cidrs:
+                self.assertEqual(ipaddress.ip_network(c_str).version, 4)
+
+        for rname in (
+            "name=ZapretManager_KillSwitch_BlockOutboundPublic_LAN_v6",
+            "name=ZapretManager_KillSwitch_BlockOutboundPublic_Wireless_v6",
+        ):
+            cmd = next(c for c in add_cmds if rname in c)
+            rem = next(a for a in cmd if a.startswith("remoteip=")).split("=", 1)[1]
+            self.assertEqual(rem, "2000::/3")
+            self.assertNotIn("::/128", rem)
+
+        v6_with_srv = ks._compute_blocked_cidrs_v6([ipaddress.ip_network("2001:db8::1/128")])
+        v6_nets = [ipaddress.ip_network(x) for x in v6_with_srv.split(",")]
+        self.assertFalse(any(ipaddress.ip_address("2001:db8::1") in n for n in v6_nets))
+        self.assertFalse(any(str(n) == "::/128" for n in v6_nets))
+
+        calls.clear()
+        with mock.patch.object(ks.subprocess, "run", side_effect=_fake_run):
+            ok_d, _ = ks.disable_killswitch()
+            self.assertTrue(ok_d)
+        self.assertTrue(
+            any("delete" in c and "name=ZapretManager_KillSwitch_BlockOutboundPublic_LAN_v6" in c for c in calls)
+        )
+        self.assertTrue(
+            any("delete" in c and "name=ZapretManager_KillSwitch_BlockOutboundPublic_Wireless_v6" in c for c in calls)
+        )
+
 
 class TestLatencyProbing(unittest.TestCase):
     def test_tcp_loopback_and_unreachable(self) -> None:

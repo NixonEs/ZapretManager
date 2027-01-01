@@ -390,7 +390,7 @@ class TestBackend(unittest.TestCase):
                 self.assertEqual(Path(cfg_mod.detect_tg_proxy_exe()).resolve(), bundled_exe.resolve())
 
     def test_v120_benchmark_helpers_and_sanitized_report(self) -> None:
-        self.assertEqual(APP_VERSION, "3.5.0")
+        self.assertEqual(APP_VERSION, "3.5.1")
 
         quick = bk.select_benchmark_strategies(ZDIR, full=False)
         full = bk.select_benchmark_strategies(ZDIR, full=True)

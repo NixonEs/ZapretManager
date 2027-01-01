@@ -12,6 +12,8 @@ _RULE_LAN = RULE_PREFIX + "AllowLAN"
 _RULE_DHCP = RULE_PREFIX + "AllowDHCP"
 _RULE_BLOCK_LAN = RULE_PREFIX + "BlockOutboundPublic_LAN"
 _RULE_BLOCK_WIFI = RULE_PREFIX + "BlockOutboundPublic_Wireless"
+_RULE_BLOCK_LAN_V6 = RULE_PREFIX + "BlockOutboundPublic_LAN_v6"
+_RULE_BLOCK_WIFI_V6 = RULE_PREFIX + "BlockOutboundPublic_Wireless_v6"
 _RULE_SERVER_PREFIX = RULE_PREFIX + "AllowServer_"
 _MAX_TRACKED_SERVERS = 64
 
@@ -21,6 +23,8 @@ _STATIC_RULES = (
     _RULE_DHCP,
     _RULE_BLOCK_LAN,
     _RULE_BLOCK_WIFI,
+    _RULE_BLOCK_LAN_V6,
+    _RULE_BLOCK_WIFI_V6,
 )
 
 _LAN_CIDRS = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
@@ -28,6 +32,7 @@ _TUN_IFACE_RE = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
 _CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
 _IPV4_ALWAYS_ALLOW = (
+    ipaddress.IPv4Network("0.0.0.0/8"),
     ipaddress.IPv4Network("10.0.0.0/8"),
     ipaddress.IPv4Network("127.0.0.0/8"),
     ipaddress.IPv4Network("169.254.0.0/16"),
@@ -37,6 +42,7 @@ _IPV4_ALWAYS_ALLOW = (
     ipaddress.IPv4Network("255.255.255.255/32"),
 )
 _IPV6_ALWAYS_ALLOW = (
+    ipaddress.IPv6Network("::/128"),
     ipaddress.IPv6Network("::1/128"),
     ipaddress.IPv6Network("fc00::/7"),
     ipaddress.IPv6Network("fe80::/10"),
@@ -73,19 +79,28 @@ def _subtract_networks(base: list, excludes: list) -> list:
     return list(ipaddress.collapse_addresses(remaining))
 
 
-def _compute_blocked_cidrs(server_nets: list) -> str:
+def _compute_blocked_cidrs_v4(server_nets: list) -> str:
     v4_ex = list(_IPV4_ALWAYS_ALLOW) + [n for n in server_nets if n.version == 4]
-    v6_ex = list(_IPV6_ALWAYS_ALLOW) + [n for n in server_nets if n.version == 6]
     v4_block = _subtract_networks([ipaddress.IPv4Network("0.0.0.0/0")], v4_ex)
-    v6_block = _subtract_networks([ipaddress.IPv6Network("::/0")], v6_ex)
-    return ",".join(str(n) for n in (*v4_block, *v6_block))
+    return ",".join(str(n) for n in v4_block)
+
+
+def _compute_blocked_cidrs_v6(server_nets: list) -> str:
+    v6_ex = [n for n in server_nets if n.version == 6]
+    v6_block = _subtract_networks([ipaddress.IPv6Network("2000::/3")], v6_ex)
+    return ",".join(str(n) for n in v6_block)
+
+
+def _compute_blocked_cidrs(server_nets: list) -> str:
+    parts = [p for p in (_compute_blocked_cidrs_v4(server_nets), _compute_blocked_cidrs_v6(server_nets)) if p]
+    return ",".join(parts)
 
 
 def _run_netsh(args: list[str]) -> subprocess.CompletedProcess:
     from . import backend as bk
 
     cmd = [bk._system_exe("netsh.exe"), "advfirewall", "firewall", *args]
-    kwargs: dict = dict(capture_output=True, text=True, check=False)
+    kwargs: dict = dict(capture_output=True, text=True, encoding="oem", errors="replace", check=False)
     if _CREATE_NO_WINDOW:
         kwargs["creationflags"] = _CREATE_NO_WINDOW
     return subprocess.run(cmd, **kwargs)
@@ -127,7 +142,7 @@ def disable_killswitch(full_sweep: bool = True) -> tuple[bool, str]:
 
 def is_killswitch_active() -> bool:
     """Return True if Kill Switch outbound block rule exists in Windows Firewall."""
-    for rule_name in (_RULE_BLOCK_LAN, _RULE_BLOCK_WIFI):
+    for rule_name in (_RULE_BLOCK_LAN, _RULE_BLOCK_WIFI, _RULE_BLOCK_LAN_V6, _RULE_BLOCK_WIFI_V6):
         proc = _run_netsh(["show", "rule", f"name={rule_name}"])
         if proc.returncode == 0:
             return True
@@ -167,7 +182,7 @@ def enable_killswitch(
     rules_to_add: list[list[str]] = [
         [
             "add", "rule", f"name={_RULE_LOOPBACK}",
-            "dir=out", "action=allow", "remoteip=127.0.0.0/8,::1/128",
+            "dir=out", "action=allow", "remoteip=127.0.0.0/8",
             "profile=any", f"description={desc}",
         ],
         [
@@ -195,16 +210,29 @@ def enable_killswitch(
             ]
         )
 
-    blocked_cidrs = _compute_blocked_cidrs(server_nets)
-    for rname, itype in ((_RULE_BLOCK_LAN, "lan"), (_RULE_BLOCK_WIFI, "wireless")):
-        rules_to_add.append(
-            [
-                "add", "rule", f"name={rname}",
-                "dir=out", "action=block", f"interfacetype={itype}",
-                f"remoteip={blocked_cidrs}",
-                "profile=any", f"description={desc}",
-            ]
-        )
+    v4_blocked = _compute_blocked_cidrs_v4(server_nets)
+    if v4_blocked:
+        for rname, itype in ((_RULE_BLOCK_LAN, "lan"), (_RULE_BLOCK_WIFI, "wireless")):
+            rules_to_add.append(
+                [
+                    "add", "rule", f"name={rname}",
+                    "dir=out", "action=block", f"interfacetype={itype}",
+                    f"remoteip={v4_blocked}",
+                    "profile=any", f"description={desc}",
+                ]
+            )
+
+    v6_blocked = _compute_blocked_cidrs_v6(server_nets)
+    if v6_blocked:
+        for rname, itype in ((_RULE_BLOCK_LAN_V6, "lan"), (_RULE_BLOCK_WIFI_V6, "wireless")):
+            rules_to_add.append(
+                [
+                    "add", "rule", f"name={rname}",
+                    "dir=out", "action=block", f"interfacetype={itype}",
+                    f"remoteip={v6_blocked}",
+                    "profile=any", f"description={desc}",
+                ]
+            )
 
     for args in rules_to_add:
         proc = _run_netsh(args)
