@@ -41,6 +41,19 @@ class ServicePulseSample:
     timestamp: float
 
 
+def classify_process_group(name: str) -> Optional[str]:
+    low = (name or "").strip().lower()
+    if not low:
+        return None
+    if low in ("winws2.exe", "winws.exe"):
+        return "zapret"
+    if "tgwsproxy" in low or "tg-ws-proxy" in low or "tg_ws_proxy" in low:
+        return "tg"
+    if low == "sing-box.exe":
+        return "vpn"
+    return None
+
+
 class ProcessMetricsCollector:
     """Non-blocking psutil process tracker caching Process objects for CPU % deltas."""
 
@@ -50,21 +63,17 @@ class ProcessMetricsCollector:
     def collect(self) -> dict[str, ProcessMetrics]:
         now = time.time()
         seen_keys: set[tuple[int, float]] = set()
-        buckets: dict[str, list[psutil.Process]] = {"zapret": [], "tg": []}
+        buckets: dict[str, list[psutil.Process]] = {"zapret": [], "tg": [], "vpn": []}
 
         for proc in psutil.process_iter(["pid", "name", "create_time"]):
             try:
-                name = (proc.info.get("name") or "").lower()
-                pid = int(proc.info["pid"])
-                ctime = float(proc.info.get("create_time") or 0.0)
-            except (psutil.NoSuchProcess, psutil.AccessDenied, TypeError, ValueError):
-                continue
-
-            if name in ("winws2.exe", "winws.exe"):
-                group = "zapret"
-            elif "tgwsproxy" in name:
-                group = "tg"
-            else:
+                info = proc.info
+                group = classify_process_group(info.get("name") or "")
+                if group is None:
+                    continue
+                pid = int(info["pid"])
+                ctime = float(info.get("create_time") or 0.0)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError, TypeError, ValueError):
                 continue
 
             key = (pid, ctime)
@@ -74,7 +83,7 @@ class ProcessMetricsCollector:
                 cached = proc
                 try:
                     cached.cpu_percent(interval=None)
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
                     pass
                 self._cache[key] = cached
             buckets[group].append(cached)
@@ -94,14 +103,17 @@ class ProcessMetricsCollector:
             oldest_ctime: Optional[float] = None
             for p in procs:
                 try:
-                    pids.append(int(p.pid))
-                    ram_bytes += int(p.memory_info().rss)
-                    cpu_total += float(p.cpu_percent(interval=None))
+                    pid_val = int(p.pid)
+                    rss = int(p.memory_info().rss)
+                    cpu = float(p.cpu_percent(interval=None))
                     pctime = float(p.create_time())
-                    if pctime > 0 and (oldest_ctime is None or pctime < oldest_ctime):
-                        oldest_ctime = pctime
                 except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
                     continue
+                pids.append(pid_val)
+                ram_bytes += rss
+                cpu_total += cpu
+                if pctime > 0 and (oldest_ctime is None or pctime < oldest_ctime):
+                    oldest_ctime = pctime
             uptime = max(0.0, now - oldest_ctime) if oldest_ctime else 0.0
             result[group] = ProcessMetrics(
                 running=bool(pids),

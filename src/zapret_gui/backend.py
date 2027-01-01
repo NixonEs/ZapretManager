@@ -40,8 +40,58 @@ from .config import (
 )
 
 _SERVICE_LOCK = threading.RLock()
+_IPSET_INFO_CACHE_LOCK = threading.Lock()
+_IPSET_INFO_CACHE: dict[tuple[str, int, int], tuple[str, int]] = {}
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 _INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
+
+_SC_MANAGER_CONNECT = 0x0001
+_SERVICE_QUERY_STATUS = 0x0004
+_ERROR_SERVICE_DOES_NOT_EXIST = 1060
+_WIN32_SERVICE_STATES: dict[int, str] = {
+    1: "STOPPED",
+    2: "START_PENDING",
+    3: "STOP_PENDING",
+    4: "RUNNING",
+    5: "CONTINUE_PENDING",
+    6: "PAUSE_PENDING",
+    7: "PAUSED",
+}
+
+
+class _SERVICE_STATUS(ctypes.Structure):
+    _fields_ = [
+        ("dwServiceType", wintypes.DWORD),
+        ("dwCurrentState", wintypes.DWORD),
+        ("dwControlsAccepted", wintypes.DWORD),
+        ("dwWin32ExitCode", wintypes.DWORD),
+        ("dwServiceSpecificExitCode", wintypes.DWORD),
+        ("dwCheckPoint", wintypes.DWORD),
+        ("dwWaitHint", wintypes.DWORD),
+    ]
+
+
+_ADVAPI32_LOCK = threading.Lock()
+_ADVAPI32_DLL: Any = None
+
+
+def _get_advapi32() -> Any:
+    global _ADVAPI32_DLL
+    if _ADVAPI32_DLL is not None:
+        return _ADVAPI32_DLL
+    with _ADVAPI32_LOCK:
+        if _ADVAPI32_DLL is None:
+            dll = ctypes.WinDLL("advapi32", use_last_error=True)
+            dll.OpenSCManagerW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+            dll.OpenSCManagerW.restype = wintypes.HANDLE
+            dll.OpenServiceW.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR, wintypes.DWORD]
+            dll.OpenServiceW.restype = wintypes.HANDLE
+            dll.QueryServiceStatus.argtypes = [wintypes.HANDLE, ctypes.POINTER(_SERVICE_STATUS)]
+            dll.QueryServiceStatus.restype = wintypes.BOOL
+            dll.CloseServiceHandle.argtypes = [wintypes.HANDLE]
+            dll.CloseServiceHandle.restype = wintypes.BOOL
+            _ADVAPI32_DLL = dll
+        return _ADVAPI32_DLL
 
 CREATE_NO_WINDOW = 0x08000000
 DETACHED_PROCESS = 0x00000008
@@ -560,7 +610,47 @@ def get_local_version(zdir: str) -> str:
         return "?"
 
 
+def _query_service_state_win32(service_name: str) -> Optional[str]:
+    if sys.platform != "win32" or not service_name or not str(service_name).strip():
+        return None
+    h_scm: Any = None
+    h_svc: Any = None
+    advapi32: Any = None
+    try:
+        advapi32 = _get_advapi32()
+        h_scm = advapi32.OpenSCManagerW(None, None, _SC_MANAGER_CONNECT)
+        if not h_scm:
+            return None
+        h_svc = advapi32.OpenServiceW(h_scm, str(service_name), _SERVICE_QUERY_STATUS)
+        if not h_svc:
+            err = ctypes.get_last_error()
+            if err == _ERROR_SERVICE_DOES_NOT_EXIST:
+                return "NOT_FOUND"
+            return None
+        status = _SERVICE_STATUS()
+        if not advapi32.QueryServiceStatus(h_svc, ctypes.byref(status)):
+            return None
+        return _WIN32_SERVICE_STATES.get(int(status.dwCurrentState))
+    except Exception:
+        return None
+    finally:
+        if advapi32 is not None:
+            if h_svc:
+                try:
+                    advapi32.CloseServiceHandle(h_svc)
+                except Exception:
+                    pass
+            if h_scm:
+                try:
+                    advapi32.CloseServiceHandle(h_scm)
+                except Exception:
+                    pass
+
+
 def query_service_state(service_name: str) -> str:
+    win32_state = _query_service_state_win32(service_name)
+    if win32_state is not None:
+        return "NOT_INSTALLED" if win32_state == "NOT_FOUND" else win32_state
     rc, out, err = _run_cmd(["sc.exe", "query", service_name], timeout=8, encoding="oem")
     combined = f"{out}\n{err}"
     if rc != 0:
@@ -1433,19 +1523,41 @@ def remove_service() -> tuple[bool, str]:
         return True, "; ".join(logs)
 
 
+def _invalidate_ipset_cache(list_file: Path) -> None:
+    target = str(list_file)
+    with _IPSET_INFO_CACHE_LOCK:
+        for key in [k for k in _IPSET_INFO_CACHE if k[0] == target]:
+            _IPSET_INFO_CACHE.pop(key, None)
+
+
 def get_ipset_info(zdir: str) -> tuple[str, int, bool]:
     list_file = Path(zdir) / "lists" / "ipset-all.txt"
     backup_file = Path(zdir) / "lists" / "ipset-all.txt.backup"
     has_backup = backup_file.is_file()
     if not list_file.is_file():
         return "any", 0, has_backup
+    try:
+        st = list_file.stat()
+    except OSError:
+        return "any", 0, has_backup
+    cache_key = (str(list_file), st.st_mtime_ns, st.st_size)
+    with _IPSET_INFO_CACHE_LOCK:
+        cached = _IPSET_INFO_CACHE.get(cache_key)
+    if cached is not None:
+        return cached[0], cached[1], has_backup
     lines = list_file.read_text(encoding="utf-8", errors="ignore").splitlines()
     non_empty = [l for l in lines if l.strip()]
     if len(non_empty) == 0:
-        return "any", 0, has_backup
-    if any("203.0.113.113/32" in l for l in non_empty):
-        return "none", len(non_empty), has_backup
-    return "loaded", len(non_empty), has_backup
+        parsed = ("any", 0)
+    elif any("203.0.113.113/32" in l for l in non_empty):
+        parsed = ("none", len(non_empty))
+    else:
+        parsed = ("loaded", len(non_empty))
+    with _IPSET_INFO_CACHE_LOCK:
+        if len(_IPSET_INFO_CACHE) >= 64:
+            _IPSET_INFO_CACHE.clear()
+        _IPSET_INFO_CACHE[cache_key] = parsed
+    return parsed[0], parsed[1], has_backup
 
 
 def set_ipset_mode(zdir: str, target_mode: str) -> tuple[bool, str]:
@@ -1467,14 +1579,17 @@ def set_ipset_mode(zdir: str, target_mode: str) -> tuple[bool, str]:
 
     if target_mode == "none":
         list_file.write_text("203.0.113.113/32\n", encoding="utf-8")
+        _invalidate_ipset_cache(list_file)
         return True, "IPSet переключён в режим «none» (фильтрация по IP-списку отключена, работают списки доменов)."
     if target_mode == "any":
         list_file.write_text("", encoding="utf-8")
+        _invalidate_ipset_cache(list_file)
         return True, "IPSet переключён в режим «any» (обход применяется ко всем IP-адресам)."
 
     # target_mode == "loaded"
     if backup_file.is_file():
         shutil.copy2(backup_file, list_file)
+        _invalidate_ipset_cache(list_file)
         return True, "IPSet переключён в режим «loaded» (восстановлен список из резервной копии)."
     return False, "Резервная копия ipset-all.txt.backup не найдена. Нажмите «Обновить IPSet» во вкладке обновлений."
 
@@ -2440,6 +2555,7 @@ def update_ipset_list(zdir: str) -> tuple[bool, str]:
         if not content.strip():
             return False, "Получен пустой список IPSet."
         list_file.write_text(content, encoding="utf-8")
+        _invalidate_ipset_cache(list_file)
         shutil.copy2(list_file, backup_file)
         lines_cnt = len([l for l in content.splitlines() if l.strip()])
         return True, f"Список ipset-all.txt обновлён ({lines_cnt} записей, режим «loaded»)."
@@ -3154,26 +3270,62 @@ def build_diagnostic_report(
 
 
 # ------------------------------------------------------------------ App Self-Auto-Update
-def parse_sha256sums(text: str, target_filename: str) -> Optional[str]:
-    target_low = Path(target_filename).name.lower() if target_filename else ""
-    stripped_lines = [l.strip() for l in text.splitlines() if l.strip() and not l.strip().startswith("#")]
+def parse_sha256sums(text: str, target_filename: Optional[str] = None) -> dict[str, str] | Optional[str]:
+    stripped_lines = [l.strip() for l in (text or "").splitlines() if l.strip() and not l.strip().startswith("#")]
+    parsed_map: dict[str, str] = {}
+    parsed_lower: dict[str, str] = {}
+
     for line in stripped_lines:
         m = re.fullmatch(r"([0-9a-fA-F]{64})\s+\*?(.+)", line)
-        if m:
+        if not m:
+            m_bsd = re.fullmatch(r"SHA256\s*\((.+)\)\s*=\s*([0-9a-fA-F]{64})", line, re.IGNORECASE)
+            if m_bsd:
+                raw_name = m_bsd.group(1).strip()
+                digest = m_bsd.group(2).lower()
+            else:
+                continue
+        else:
             digest = m.group(1).lower()
-            fname = Path(m.group(2).strip()).name.lower()
-            if not target_low or fname == target_low:
-                return digest
+            raw_name = m.group(2).strip()
+        fname = Path(raw_name.replace("\\", "/")).name
+        if fname:
+            parsed_map[fname] = digest
+            parsed_lower[fname.lower()] = digest
+
+    if target_filename is None:
+        return parsed_map
+
+    target_low = Path(target_filename.replace("\\", "/")).name.lower() if target_filename else ""
+    if not target_low:
+        if parsed_lower:
+            return next(iter(parsed_lower.values()))
+    elif target_low in parsed_lower:
+        return parsed_lower[target_low]
+
     if len(stripped_lines) == 1 and re.fullmatch(r"[0-9a-fA-F]{64}", stripped_lines[0]):
         return stripped_lines[0].lower()
     return None
 
 
 def verify_sha256_bytes(payload: bytes, expected_hex: str) -> bool:
-    clean = expected_hex.strip().lower()
+    clean = (expected_hex or "").strip().lower()
     if not re.fullmatch(r"[0-9a-fA-F]{64}", clean):
         return False
     actual = hashlib.sha256(payload).hexdigest().lower()
+    return hmac.compare_digest(actual, clean)
+
+
+def verify_file_sha256(path: Path, expected_hex: str) -> bool:
+    clean = (expected_hex or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", clean):
+        return False
+    p = Path(path)
+    if not p.is_file():
+        return False
+    try:
+        actual = _sha256_file(p).lower()
+    except OSError:
+        return False
     return hmac.compare_digest(actual, clean)
 
 
@@ -3360,6 +3512,9 @@ def download_and_launch_app_update(rel: AppReleaseInfo) -> tuple[bool, bool, str
         return False, False, "Контрольная сумма SHA-256 архива обновления не совпала! Обновление отменено."
 
     zip_path.write_bytes(payload)
+    if not verify_file_sha256(zip_path, expected_sha):
+        shutil.rmtree(staging_root, ignore_errors=True)
+        return False, False, "Контрольная сумма SHA-256 сохранённого архива обновления не совпала! Обновление отменено."
     ok, payload_dir, err = stage_app_update_zip(zip_path, staging_root)
     if not ok or payload_dir is None:
         shutil.rmtree(staging_root, ignore_errors=True)
